@@ -1,0 +1,779 @@
+//! Install / uninstall engine. Runs on a background thread and reports
+//! progress to the UI over a channel; the UI never blocks on IO.
+//!
+//! Windows does the real thing. Off Windows it is a mock: steps are
+//! simulated with delays and nothing is downloaded — unless
+//! `--offline-dir` is given, in which case the real fetch/verify/extract
+//! path runs against the local files into the mock install dir, so the
+//! checksum and zip handling can be exercised in development and CI.
+
+use crate::release::{self, Source};
+use crate::state::WidgetOutcome;
+use anyhow::{Context, Result, bail};
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+#[derive(Debug, Clone)]
+pub enum ProgressEvent {
+    StepStarted(String),
+    /// Overall 0.0..=1.0.
+    Progress(f32),
+    Finished {
+        widget: WidgetOutcome,
+    },
+    Failed(String),
+    UninstallFinished,
+}
+
+#[derive(Debug, Clone)]
+pub struct InstallOptions {
+    pub install_widget: bool,
+    pub start_with_windows: bool,
+    pub source: Source,
+}
+
+pub fn spawn_install(options: InstallOptions, tx: flume::Sender<ProgressEvent>) {
+    std::thread::Builder::new()
+        .name("ally-ally-installer-engine".into())
+        .spawn(move || {
+            let result = run_install(&options, &tx);
+            match result {
+                Ok(widget) => {
+                    let _ = tx.send(ProgressEvent::Finished { widget });
+                }
+                Err(e) => {
+                    crate::log!("install failed: {e:#}");
+                    let _ = tx.send(ProgressEvent::Failed(format!("{e:#}")));
+                }
+            }
+        })
+        .expect("spawning install engine thread");
+}
+
+pub fn spawn_uninstall(tx: flume::Sender<ProgressEvent>) {
+    std::thread::Builder::new()
+        .name("ally-ally-uninstaller-engine".into())
+        .spawn(move || {
+            if let Err(e) = run_uninstall() {
+                // Uninstall is best-effort per step; surface the failure
+                // in the log and still show the done page, which notes
+                // what is left behind.
+                crate::log!("uninstall problem: {e:#}");
+            }
+            let _ = tx.send(ProgressEvent::UninstallFinished);
+        })
+        .expect("spawning uninstall engine thread");
+}
+
+fn step(tx: &flume::Sender<ProgressEvent>, label: &str, progress: f32) {
+    crate::log!("step: {label}");
+    let _ = tx.send(ProgressEvent::StepStarted(label.to_string()));
+    let _ = tx.send(ProgressEvent::Progress(progress));
+}
+
+fn run_install(
+    options: &InstallOptions,
+    tx: &flume::Sender<ProgressEvent>,
+) -> Result<WidgetOutcome> {
+    crate::log!(
+        "installing ally-ally {} from {} (widget={}, autostart={})",
+        release::VERSION,
+        options.source.describe(),
+        options.install_widget,
+        options.start_with_windows
+    );
+
+    #[cfg(not(windows))]
+    {
+        if matches!(options.source, Source::Url(_)) {
+            return mock_install(options, tx);
+        }
+        // Offline dir off Windows: real verify/extract into the mock
+        // install dir, widget step simulated (no MSIX off Windows).
+    }
+
+    // -- Checksums first: nothing is extracted unverified. ----------------
+    step(tx, "Fetching checksums…", 0.02);
+    let sums_bytes = options
+        .source
+        .fetch(release::SUMS_FILE, |_| {})
+        .context("fetching SHA256SUMS.txt")?;
+    let sums = release::parse_sha256sums(&String::from_utf8_lossy(&sums_bytes))?;
+
+    // -- App zip -----------------------------------------------------------
+    step(tx, "Downloading ally-ally…", 0.05);
+    let app_zip = options.source.fetch(release::APP_ZIP, |f| {
+        let _ = tx.send(ProgressEvent::Progress(0.05 + 0.35 * f));
+    })?;
+    release::verify_checksum(release::APP_ZIP, &app_zip, &sums)?;
+
+    let install_dir = release::install_dir();
+    step(tx, "Stopping any running ally-ally…", 0.42);
+    stop_running_app(&install_dir)?;
+
+    step(
+        tx,
+        &format!("Installing to {}…", install_dir.display()),
+        0.45,
+    );
+    extract_zip(&app_zip, &install_dir).context("extracting ally-ally")?;
+    let app_exe = release::app_exe_path();
+    if !app_exe.exists() {
+        bail!(
+            "{} did not contain ally-ally.exe at its root",
+            release::APP_ZIP
+        );
+    }
+
+    // -- Uninstaller copy + shortcut + ARP entry --------------------------
+    step(tx, "Creating shortcut and uninstall entry…", 0.55);
+    copy_self_as_uninstaller(&install_dir)?;
+    create_start_menu_shortcut(&app_exe)?;
+    register_uninstall_entry(&install_dir)?;
+
+    // -- Start with Windows -------------------------------------------------
+    step(tx, "Applying startup option…", 0.60);
+    set_autostart(options.start_with_windows, &app_exe)?;
+
+    // -- Game Bar widget (optional, elevated, non-fatal) -------------------
+    let widget = if options.install_widget {
+        step(tx, "Downloading Game Bar widget…", 0.65);
+        match install_widget(options, &sums, tx) {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                crate::log!("widget install failed (non-fatal): {e:#}");
+                WidgetOutcome::Failed
+            }
+        }
+    } else {
+        WidgetOutcome::NotRequested
+    };
+
+    step(tx, "Finishing up…", 0.98);
+    crate::log!("install complete (widget: {widget:?})");
+    Ok(widget)
+}
+
+fn install_widget(
+    options: &InstallOptions,
+    sums: &std::collections::HashMap<String, String>,
+    tx: &flume::Sender<ProgressEvent>,
+) -> Result<WidgetOutcome> {
+    let widget_zip = options.source.fetch(release::WIDGET_ZIP, |f| {
+        let _ = tx.send(ProgressEvent::Progress(0.65 + 0.15 * f));
+    })?;
+    release::verify_checksum(release::WIDGET_ZIP, &widget_zip, sums)?;
+
+    let temp = std::env::temp_dir().join(format!("ally-ally-widget-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp);
+    extract_zip(&widget_zip, &temp).context("extracting Game Bar widget")?;
+    let script = temp.join("Install.ps1");
+    if !script.exists() {
+        bail!(
+            "{} did not contain Install.ps1 at its root",
+            release::WIDGET_ZIP
+        );
+    }
+
+    step(
+        tx,
+        "Installing Game Bar widget (administrator approval needed)…",
+        0.85,
+    );
+    let outcome = run_widget_install_script(&script);
+    let _ = std::fs::remove_dir_all(&temp);
+    outcome
+}
+
+/// Extract a zip into `dest`, refusing entries that would escape it.
+fn extract_zip(bytes: &[u8], dest: &Path) -> Result<()> {
+    std::fs::create_dir_all(dest).with_context(|| format!("creating {}", dest.display()))?;
+    let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).context("opening zip")?;
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).context("reading zip entry")?;
+        let Some(relative) = entry.enclosed_name() else {
+            bail!(
+                "zip entry {:?} would escape the install directory",
+                entry.name()
+            );
+        };
+        let target = dest.join(&relative);
+        if entry.is_dir() {
+            std::fs::create_dir_all(&target)?;
+            continue;
+        }
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut file = std::fs::File::create(&target)
+            .with_context(|| format!("writing {}", target.display()))?;
+        std::io::copy(&mut entry, &mut file)
+            .with_context(|| format!("writing {}", target.display()))?;
+    }
+    Ok(())
+}
+
+fn copy_self_as_uninstaller(install_dir: &Path) -> Result<()> {
+    let self_exe = std::env::current_exe().context("locating installer exe")?;
+    let dest = install_dir.join("uninstall.exe");
+    // Re-running the installer from inside the install dir (or the
+    // uninstaller itself) must not try to copy over itself.
+    let same = std::fs::canonicalize(&self_exe)
+        .ok()
+        .zip(std::fs::canonicalize(&dest).ok())
+        .is_some_and(|(a, b)| a == b);
+    if !same {
+        std::fs::copy(&self_exe, &dest)
+            .with_context(|| format!("copying uninstaller to {}", dest.display()))?;
+    }
+    Ok(())
+}
+
+/// Launch the installed app, unelevated, detached.
+pub fn launch_app() -> Result<()> {
+    let exe = release::app_exe_path();
+    crate::log!("launching {}", exe.display());
+    #[cfg(windows)]
+    {
+        std::process::Command::new(&exe)
+            .current_dir(release::install_dir())
+            .spawn()
+            .with_context(|| format!("launching {}", exe.display()))?;
+    }
+    #[cfg(not(windows))]
+    {
+        crate::log!("mock launch of {} (not on Windows)", exe.display());
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Platform operations. Windows: real. Elsewhere: log-only no-ops so the
+// offline-dir flow can run end to end in development.
+// ---------------------------------------------------------------------------
+
+#[cfg(windows)]
+fn stop_running_app(install_dir: &Path) -> Result<()> {
+    // Only stop an ally-ally.exe running from our install dir; a copy
+    // elsewhere is the user's business. PowerShell is the pragmatic way
+    // to match by path without a process-enumeration dance.
+    let exe = install_dir.join("ally-ally.exe");
+    let script = format!(
+        "$p = Get-Process -Name ally-ally -ErrorAction SilentlyContinue | \
+         Where-Object {{ $_.Path -eq '{}' }}; \
+         if ($p) {{ $p | Stop-Process -Force; Start-Sleep -Milliseconds 500 }}",
+        exe.display().to_string().replace('\'', "''")
+    );
+    let status = std::process::Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            &script,
+        ])
+        .status()
+        .context("checking for a running ally-ally")?;
+    if !status.success() {
+        bail!(
+            "Could not stop the running ally-ally. Quit it (System page → Quit) \
+             and run the installer again."
+        );
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn stop_running_app(_install_dir: &Path) -> Result<()> {
+    Ok(())
+}
+
+#[cfg(windows)]
+fn create_start_menu_shortcut(app_exe: &Path) -> Result<()> {
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+        CoUninitialize, IPersistFile,
+    };
+    use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+    use windows::core::{Interface, PCWSTR};
+
+    let appdata = std::env::var("APPDATA").context("APPDATA not set")?;
+    let programs = PathBuf::from(appdata)
+        .join("Microsoft")
+        .join("Windows")
+        .join("Start Menu")
+        .join("Programs");
+    std::fs::create_dir_all(&programs)?;
+    let link_path = programs.join("ally-ally.lnk");
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    // SAFETY: COM apartment init on this thread, balanced by
+    // CoUninitialize; all strings are NUL-terminated wide buffers that
+    // outlive the calls.
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let result = (|| -> Result<()> {
+            let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)
+                .context("creating ShellLink")?;
+            let exe_w = wide(&app_exe.display().to_string());
+            link.SetPath(PCWSTR(exe_w.as_ptr()))
+                .context("setting shortcut target")?;
+            if let Some(dir) = app_exe.parent() {
+                let dir_w = wide(&dir.display().to_string());
+                let _ = link.SetWorkingDirectory(PCWSTR(dir_w.as_ptr()));
+            }
+            let desc_w = wide("ally-ally — ROG Ally control app");
+            let _ = link.SetDescription(PCWSTR(desc_w.as_ptr()));
+            let persist: IPersistFile = link.cast().context("IPersistFile")?;
+            let link_w = wide(&link_path.display().to_string());
+            persist
+                .Save(PCWSTR(link_w.as_ptr()), true)
+                .context("saving shortcut")?;
+            Ok(())
+        })();
+        CoUninitialize();
+        result?;
+    }
+    crate::log!("shortcut created: {}", link_path.display());
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn create_start_menu_shortcut(app_exe: &Path) -> Result<()> {
+    crate::log!("mock shortcut for {}", app_exe.display());
+    Ok(())
+}
+
+#[cfg(windows)]
+mod registry {
+    use anyhow::{Context, Result};
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_DWORD, REG_SZ, RegCloseKey, RegCreateKeyExW,
+        RegDeleteKeyW, RegDeleteValueW, RegSetValueExW,
+    };
+    use windows::core::PCWSTR;
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    pub fn set_string(key_path: &str, name: &str, value: &str) -> Result<()> {
+        // SAFETY: NUL-terminated wide strings; handle closed on all paths.
+        unsafe {
+            let mut key = HKEY::default();
+            let key_w = wide(key_path);
+            let rc = RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(key_w.as_ptr()),
+                None,
+                PCWSTR::null(),
+                Default::default(),
+                KEY_WRITE,
+                None,
+                &mut key,
+                None,
+            );
+            if rc != ERROR_SUCCESS {
+                anyhow::bail!("RegCreateKeyExW({key_path}) failed: {rc:?}");
+            }
+            let name_w = wide(name);
+            let value_w = wide(value);
+            let bytes: &[u8] =
+                std::slice::from_raw_parts(value_w.as_ptr() as *const u8, value_w.len() * 2);
+            let rc = RegSetValueExW(key, PCWSTR(name_w.as_ptr()), None, REG_SZ, Some(bytes));
+            let _ = RegCloseKey(key);
+            if rc != ERROR_SUCCESS {
+                anyhow::bail!("RegSetValueExW({key_path}\\{name}) failed: {rc:?}");
+            }
+        }
+        Ok(())
+    }
+
+    pub fn set_dword(key_path: &str, name: &str, value: u32) -> Result<()> {
+        // SAFETY: as set_string.
+        unsafe {
+            let mut key = HKEY::default();
+            let key_w = wide(key_path);
+            let rc = RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(key_w.as_ptr()),
+                None,
+                PCWSTR::null(),
+                Default::default(),
+                KEY_WRITE,
+                None,
+                &mut key,
+                None,
+            );
+            if rc != ERROR_SUCCESS {
+                anyhow::bail!("RegCreateKeyExW({key_path}) failed: {rc:?}");
+            }
+            let name_w = wide(name);
+            let rc = RegSetValueExW(
+                key,
+                PCWSTR(name_w.as_ptr()),
+                None,
+                REG_DWORD,
+                Some(&value.to_le_bytes()),
+            );
+            let _ = RegCloseKey(key);
+            if rc != ERROR_SUCCESS {
+                anyhow::bail!("RegSetValueExW({key_path}\\{name}) failed: {rc:?}");
+            }
+        }
+        Ok(())
+    }
+
+    pub fn delete_value(key_path: &str, name: &str) -> Result<()> {
+        // SAFETY: NUL-terminated wide strings; missing key/value is fine.
+        unsafe {
+            let mut key = HKEY::default();
+            let key_w = wide(key_path);
+            let rc = RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(key_w.as_ptr()),
+                None,
+                PCWSTR::null(),
+                Default::default(),
+                KEY_WRITE,
+                None,
+                &mut key,
+                None,
+            );
+            if rc != ERROR_SUCCESS {
+                return Ok(());
+            }
+            let name_w = wide(name);
+            let _ = RegDeleteValueW(key, PCWSTR(name_w.as_ptr()));
+            let _ = RegCloseKey(key);
+        }
+        Ok(())
+    }
+
+    pub fn delete_key(key_path: &str) -> Result<()> {
+        // SAFETY: NUL-terminated wide string; missing key is fine.
+        unsafe {
+            let key_w = wide(key_path);
+            let _ = RegDeleteKeyW(HKEY_CURRENT_USER, PCWSTR(key_w.as_ptr()));
+        }
+        Ok(())
+    }
+
+    pub fn set_string_ctx(key_path: &str, name: &str, value: &str) -> Result<()> {
+        set_string(key_path, name, value)
+            .with_context(|| format!("writing registry {key_path}\\{name}"))
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\ally-ally";
+#[cfg_attr(not(windows), allow(dead_code))]
+const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+
+#[cfg(windows)]
+fn register_uninstall_entry(install_dir: &Path) -> Result<()> {
+    let uninstaller = install_dir.join("uninstall.exe");
+    registry::set_string_ctx(UNINSTALL_KEY, "DisplayName", "ally-ally")?;
+    registry::set_string_ctx(UNINSTALL_KEY, "DisplayVersion", release::VERSION)?;
+    registry::set_string_ctx(UNINSTALL_KEY, "Publisher", "Jonathan Sellier")?;
+    registry::set_string_ctx(
+        UNINSTALL_KEY,
+        "InstallLocation",
+        &install_dir.display().to_string(),
+    )?;
+    registry::set_string_ctx(
+        UNINSTALL_KEY,
+        "UninstallString",
+        &format!("\"{}\" --uninstall", uninstaller.display()),
+    )?;
+    registry::set_string_ctx(
+        UNINSTALL_KEY,
+        "DisplayIcon",
+        &install_dir.join("ally-ally.exe").display().to_string(),
+    )?;
+    registry::set_dword(UNINSTALL_KEY, "NoModify", 1)?;
+    registry::set_dword(UNINSTALL_KEY, "NoRepair", 1)?;
+    crate::log!("uninstall entry registered (HKCU\\{UNINSTALL_KEY})");
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn register_uninstall_entry(install_dir: &Path) -> Result<()> {
+    crate::log!("mock uninstall entry for {}", install_dir.display());
+    Ok(())
+}
+
+#[cfg(windows)]
+fn set_autostart(enabled: bool, app_exe: &Path) -> Result<()> {
+    if enabled {
+        registry::set_string_ctx(
+            RUN_KEY,
+            "ally-ally",
+            &format!("\"{}\" --background", app_exe.display()),
+        )?;
+        crate::log!("autostart enabled");
+    } else {
+        // Remove a value left by a prior install; absent is fine.
+        registry::delete_value(RUN_KEY, "ally-ally")?;
+        crate::log!("autostart disabled");
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn set_autostart(enabled: bool, _app_exe: &Path) -> Result<()> {
+    crate::log!("mock autostart = {enabled}");
+    Ok(())
+}
+
+/// Run the widget's Install.ps1 elevated and wait. UAC decline is
+/// `Skipped`, not an error: the base app is already installed.
+#[cfg(windows)]
+fn run_widget_install_script(script: &Path) -> Result<WidgetOutcome> {
+    use windows::Win32::Foundation::{CloseHandle, ERROR_CANCELLED, GetLastError};
+    use windows::Win32::System::Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject};
+    use windows::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
+    use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
+    use windows::core::PCWSTR;
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    let verb = wide("runas");
+    let file = wide("powershell.exe");
+    let params = wide(&format!(
+        "-NoProfile -ExecutionPolicy Bypass -File \"{}\" -NoElevate",
+        script.display()
+    ));
+
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS,
+        lpVerb: PCWSTR(verb.as_ptr()),
+        lpFile: PCWSTR(file.as_ptr()),
+        lpParameters: PCWSTR(params.as_ptr()),
+        nShow: SW_HIDE.0,
+        ..Default::default()
+    };
+
+    // SAFETY: info and its strings are valid for the call; the process
+    // handle (if any) is waited on and closed here.
+    unsafe {
+        if ShellExecuteExW(&mut info).is_err() {
+            let err = GetLastError();
+            if err == ERROR_CANCELLED {
+                crate::log!("widget install: UAC declined");
+                return Ok(WidgetOutcome::Skipped);
+            }
+            bail!("could not start elevated widget install: {err:?}");
+        }
+        let process = info.hProcess;
+        if process.is_invalid() {
+            bail!("elevated widget install returned no process handle");
+        }
+        WaitForSingleObject(process, INFINITE);
+        let mut code = 0u32;
+        let _ = GetExitCodeProcess(process, &mut code);
+        let _ = CloseHandle(process);
+        crate::log!("widget Install.ps1 exit code {code}");
+        if code == 0 {
+            Ok(WidgetOutcome::Installed)
+        } else {
+            Ok(WidgetOutcome::Failed)
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn run_widget_install_script(script: &Path) -> Result<WidgetOutcome> {
+    crate::log!("mock widget install via {}", script.display());
+    std::thread::sleep(Duration::from_millis(400));
+    Ok(WidgetOutcome::Installed)
+}
+
+// ---------------------------------------------------------------------------
+// Uninstall
+// ---------------------------------------------------------------------------
+
+fn run_uninstall() -> Result<()> {
+    let install_dir = release::install_dir();
+    crate::log!("uninstalling ally-ally from {}", install_dir.display());
+
+    stop_running_app(&install_dir)?;
+
+    // Widget package (unelevated; per-user removal). Cert and any OEM
+    // slot claim are left: both need admin, noted on the done page.
+    remove_widget_package();
+
+    // Shortcut.
+    #[cfg(windows)]
+    {
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            let link = PathBuf::from(appdata)
+                .join("Microsoft")
+                .join("Windows")
+                .join("Start Menu")
+                .join("Programs")
+                .join("ally-ally.lnk");
+            let _ = std::fs::remove_file(&link);
+        }
+        registry::delete_value(RUN_KEY, "ally-ally")?;
+        registry::delete_key(UNINSTALL_KEY)?;
+    }
+
+    // Install dir: we are (usually) running from inside it as
+    // uninstall.exe, so delete what we can now and schedule the rest
+    // via a detached cmd that waits for us to exit.
+    remove_install_dir(&install_dir)?;
+
+    crate::log!("uninstall complete; config (%APPDATA%\\ally-ally) and logs left in place");
+    Ok(())
+}
+
+#[cfg(windows)]
+fn remove_widget_package() {
+    let script = "Get-AppxPackage -Name AllyAlly.GameBarWidget | Remove-AppxPackage";
+    match std::process::Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            script,
+        ])
+        .status()
+    {
+        Ok(status) => crate::log!("widget package removal exit: {status}"),
+        Err(e) => crate::log!("widget package removal failed to start: {e}"),
+    }
+}
+
+#[cfg(not(windows))]
+fn remove_widget_package() {
+    crate::log!("mock widget package removal");
+}
+
+fn remove_install_dir(install_dir: &Path) -> Result<()> {
+    if !install_dir.exists() {
+        return Ok(());
+    }
+    // Delete everything except a possibly-running uninstall.exe first.
+    if let Ok(entries) = std::fs::read_dir(install_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path
+                .file_name()
+                .is_some_and(|n| n.eq_ignore_ascii_case("uninstall.exe"))
+            {
+                continue;
+            }
+            if path.is_dir() {
+                let _ = std::fs::remove_dir_all(&path);
+            } else {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        // Detached cmd: wait for this process to exit, then remove the
+        // directory (including uninstall.exe itself).
+        let command = format!(
+            "timeout /t 2 /nobreak >nul & rmdir /s /q \"{}\"",
+            install_dir.display()
+        );
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        std::process::Command::new("cmd.exe")
+            .args(["/C", &command])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .context("scheduling install-dir removal")?;
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = std::fs::remove_dir_all(install_dir);
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Mock install (non-Windows, no offline dir)
+// ---------------------------------------------------------------------------
+
+#[cfg(not(windows))]
+fn mock_install(
+    options: &InstallOptions,
+    tx: &flume::Sender<ProgressEvent>,
+) -> Result<WidgetOutcome> {
+    crate::log!("mock install (not on Windows; no downloads)");
+    let steps: &[(&str, f32)] = &[
+        ("Fetching checksums…", 0.05),
+        ("Downloading ally-ally…", 0.35),
+        ("Verifying checksum…", 0.42),
+        ("Installing (mock)…", 0.55),
+        ("Creating shortcut and uninstall entry…", 0.62),
+        ("Applying startup option…", 0.68),
+    ];
+    for (label, progress) in steps {
+        step(tx, label, *progress);
+        std::thread::sleep(Duration::from_millis(350));
+    }
+    let widget = if options.install_widget {
+        step(
+            tx,
+            "Installing Game Bar widget (administrator approval needed)…",
+            0.9,
+        );
+        std::thread::sleep(Duration::from_millis(600));
+        WidgetOutcome::Installed
+    } else {
+        WidgetOutcome::NotRequested
+    };
+    step(tx, "Finishing up…", 0.98);
+    std::thread::sleep(Duration::from_millis(200));
+    Ok(widget)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn make_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, data) in entries {
+            writer
+                .start_file(*name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(data).unwrap();
+        }
+        writer.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn extract_zip_writes_files() {
+        let dir = std::env::temp_dir().join(format!("ally-installer-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let bytes = make_zip(&[("ally-ally.exe", b"MZ"), ("sub/file.txt", b"hi")]);
+        extract_zip(&bytes, &dir).unwrap();
+        assert_eq!(std::fs::read(dir.join("ally-ally.exe")).unwrap(), b"MZ");
+        assert_eq!(std::fs::read(dir.join("sub/file.txt")).unwrap(), b"hi");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_zip_rejects_traversal() {
+        let dir = std::env::temp_dir().join(format!("ally-installer-test2-{}", std::process::id()));
+        let bytes = make_zip(&[("../evil.exe", b"MZ")]);
+        assert!(extract_zip(&bytes, &dir).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
