@@ -30,6 +30,7 @@ mod ipc;
 mod log;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod model;
+mod single_instance;
 mod ui;
 mod updates;
 
@@ -41,6 +42,13 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let mock = args.iter().any(|a| a == "--mock") || !cfg!(windows);
     let background = args.iter().any(|a| a == "--background");
+
+    // One daemon only: a second launch shows the running copy's UI (the
+    // way back in when start-in-background is on) and exits.
+    if !args.iter().any(|a| a == "--check-updates") && !single_instance::claim_or_signal_existing()
+    {
+        return;
+    }
 
     crate::log!("mock={mock} background={background}");
     let (mut settings, config_warning) = config::load();
