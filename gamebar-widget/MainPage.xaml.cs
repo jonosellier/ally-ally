@@ -69,7 +69,9 @@ namespace AllyAllyWidget
 
         private async void MainPage_Loaded(object sender, RoutedEventArgs e)
         {
+            WidgetLog.Write("MainPage loaded; refreshing");
             await RefreshAsync();
+            WidgetLog.Write("initial refresh done");
             refreshTimer.Start();
 
             if (!initialFocusSet)
@@ -154,12 +156,15 @@ namespace AllyAllyWidget
                     try
                     {
                         DaemonState state = await next.Request();
+                        WidgetLog.Write("request ok: mode=" + state.Mode +
+                            " spl=" + state.Spl + " refresh=" + state.RefreshHz);
                         ApplyState(state);
                         SetDaemonAvailable(true);
                         StatusText.Text = "";
                     }
-                    catch (DaemonUnavailableException)
+                    catch (DaemonUnavailableException ex)
                     {
+                        WidgetLog.Write("daemon unavailable: " + ex.InnerException);
                         SetDaemonAvailable(false);
                         // Queued actions would fail the same way; drop them
                         // rather than replaying stale intent on recovery.
@@ -175,6 +180,7 @@ namespace AllyAllyWidget
                     }
                     catch (Exception ex)
                     {
+                        WidgetLog.Write("request failed: " + ex);
                         if (next.ShowError)
                         {
                             StatusText.Text = ex.Message;
