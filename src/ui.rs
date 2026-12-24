@@ -108,7 +108,7 @@ fn set_native_window_visible(window: &Window, visible: bool) {
         use raw_window_handle::{HasWindowHandle, RawWindowHandle};
         use windows::Win32::Foundation::HWND;
         use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOW, ShowWindow};
-        if let Ok(handle) = window.window_handle() {
+        if let Ok(handle) = <Window as HasWindowHandle>::window_handle(window) {
             if let RawWindowHandle::Win32(win32) = handle.as_raw() {
                 // SAFETY: hwnd comes from GPUI's live platform window.
                 unsafe {
