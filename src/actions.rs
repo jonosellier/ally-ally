@@ -128,6 +128,7 @@ fn os_action(action: &OemAction) -> ActionOutcome {
     use crate::hw::windows::os;
     let result = match action {
         OemAction::Screenshot => os::send_key_chord(&["Win", "Shift", "S"]),
+        OemAction::OpenGameBar => os::send_key_chord(&["Win", "G"]),
         OemAction::TaskView => os::send_key_chord(&["Win", "Tab"]),
         OemAction::ShowDesktop => os::send_key_chord(&["Win", "D"]),
         OemAction::OnScreenKeyboard => os::send_key_chord(&["Win", "Ctrl", "O"]),
