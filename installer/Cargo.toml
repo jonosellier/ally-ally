@@ -1,0 +1,39 @@
+[package]
+name = "ally-ally-installer"
+version = "0.1.0"
+edition = "2024"
+description = "Controller-friendly bootstrapper installer for ally-ally (ROG Ally / Ally X)"
+license = "MIT"
+
+# Standalone crate, deliberately NOT a workspace member of the main app:
+# it ships as a bare exe that downloads the release zips, and it doubles
+# as the uninstaller (copied into the install dir as uninstall.exe).
+
+[dependencies]
+# Same exact pins as the main crate (GPUI types are source-specific).
+gpui = "=0.3.0"
+gpui_platform = { version = "=0.3.0", features = ["font-kit", "wayland", "x11"] }
+anyhow = "1"
+flume = "0.11"
+# Blocking HTTPS downloads on a background thread. proxy-from-env +
+# native-certs so downloads work behind TLS-terminating proxies.
+ureq = { version = "2", features = ["proxy-from-env", "native-certs"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+sha2 = "0.10"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Input_XboxController",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+opt-level = 2
