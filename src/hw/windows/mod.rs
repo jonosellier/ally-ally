@@ -710,7 +710,7 @@ fn oem_listener_loop(tx: flume::Sender<OemEvent>) {
         let device = match open_controller_device() {
             Ok(d) => d,
             Err(e) => {
-                eprintln!("[ally-ally] OEM listener: {e:#}; retrying");
+                crate::log!("OEM listener: {e:#}; retrying");
                 std::thread::sleep(Duration::from_secs(2));
                 continue;
             }
@@ -747,7 +747,7 @@ fn oem_listener_loop(tx: flume::Sender<OemEvent>) {
                     }
                 }
                 Err(e) => {
-                    eprintln!("[ally-ally] OEM listener read failed: {e}; reopening");
+                    crate::log!("OEM listener read failed: {e}; reopening");
                     std::thread::sleep(Duration::from_secs(1));
                     continue 'reopen;
                 }
@@ -1225,7 +1225,7 @@ impl Hardware for WindowsHardware {
         // 4. Windows power overlay + CPU boost: best effort, never fails the
         //    profile (the ACPI settings above are the ones that matter).
         if let Err(e) = apply_windows_power(profile.windows_power, profile.cpu_boost) {
-            eprintln!("[ally-ally] Windows power settings: {e:#}");
+            crate::log!("Windows power settings: {e:#}");
         }
 
         if errors.is_empty() {
