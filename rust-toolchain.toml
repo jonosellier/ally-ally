@@ -1,0 +1,4 @@
+[toolchain]
+# GPUI 0.3.0 tracks latest stable (needs >= 1.100, edition 2024).
+channel = "stable"
+components = ["rustfmt", "clippy"]
