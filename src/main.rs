@@ -4,8 +4,11 @@
 //! One process does both jobs:
 //! - resident background daemon (OEM button bindings, re-applying TDP /
 //!   controller config after sleep and power changes), and
-//! - fullscreen GPUI settings UI, opened on launch or via the Armoury
-//!   Crate / Command Center button, hidden (not exited) with B.
+//! - fullscreen GPUI settings UI, opened on launch (quick settings live
+//!   in the Game Bar widget; OEM buttons are customisable, unbound by
+//!   default), hidden (not exited) with B.
+//!
+//! Logs: %LOCALAPPDATA%\ally-ally\logs\ally-ally-YYYY-MM-DD.log
 //!
 //! Flags:
 //!   --background   start hidden (autostart)
@@ -24,6 +27,7 @@ mod hw;
 mod input;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod ipc;
+mod log;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod model;
 mod ui;
@@ -33,13 +37,23 @@ use app_state::AppState;
 use std::sync::{Arc, Mutex};
 
 fn main() {
+    log::init();
     let args: Vec<String> = std::env::args().collect();
     let mock = args.iter().any(|a| a == "--mock") || !cfg!(windows);
     let background = args.iter().any(|a| a == "--background");
 
+    crate::log!("mock={mock} background={background}");
     let (mut settings, config_warning) = config::load();
+    crate::log!("config loaded from {}", config::config_path().display());
     let hw = hw::create_hardware(mock);
+    crate::log!("hardware backend created");
     let info = hw.lock().unwrap().system_info();
+    crate::log!(
+        "system: {} ({}) BIOS {}",
+        info.model.label(),
+        info.model_string,
+        info.bios_version
+    );
 
     // First run (no config file yet): seed stock profiles for this model.
     if !config::config_path().exists() {
@@ -63,20 +77,39 @@ fn main() {
         ));
     }
 
-    // Apply persisted state before the UI opens, so --background autostart
-    // restores TDP/bindings/battery limit without user interaction.
+    // Apply persisted state on a background thread: hardware transports
+    // (ATKACPI, HID, SCM) can stall for seconds, and the UI must open
+    // immediately regardless. Warnings arrive as toasts + log lines.
+    let (toast_tx, toast_rx) = flume::unbounded::<String>();
     {
-        let s = settings.lock().unwrap().clone();
-        if s.stop_asus_services {
-            if let Ok(mut h) = hw.lock() {
-                if let Err(e) = h.set_asus_services_stopped(true) {
-                    startup_warnings.push(format!("Stopping ASUS services: {e:#}"));
+        let settings = settings.clone();
+        let hw = hw.clone();
+        let toast_tx = toast_tx.clone();
+        std::thread::Builder::new()
+            .name("ally-ally-startup-apply".into())
+            .spawn(move || {
+                let s = settings.lock().unwrap().clone();
+                let mut warnings = Vec::new();
+                if s.stop_asus_services {
+                    crate::log!("stopping ASUS services");
+                    if let Ok(mut h) = hw.lock() {
+                        if let Err(e) = h.set_asus_services_stopped(true) {
+                            warnings.push(format!("Stopping ASUS services: {e:#}"));
+                        }
+                    }
                 }
-            }
-        }
-        startup_warnings.extend(app_state::apply_all(&hw, &s));
+                crate::log!("applying persisted settings");
+                warnings.extend(app_state::apply_all(&hw, &s));
+                crate::log!("settings applied ({} warnings)", warnings.len());
+                for w in warnings {
+                    crate::log!("startup warning: {w}");
+                    let _ = toast_tx.send(w);
+                }
+            })
+            .expect("spawning startup apply thread");
     }
 
+    crate::log!("starting gamepad poller + OEM listener");
     let (nav_tx, nav_rx) = flume::unbounded();
     input::spawn_gamepad_poller(nav_tx);
     let (oem_tx, oem_rx) = flume::unbounded();
@@ -92,16 +125,19 @@ fn main() {
     ipc::spawn_ipc_server(settings.clone(), hw.clone(), open_tx);
 
     let start_hidden = background || settings.lock().unwrap().start_in_background;
+    crate::log!("opening UI (start_hidden={start_hidden})");
     ui::run(AppState {
         settings,
         hw,
         nav_rx,
         oem_rx,
         open_rx,
+        toast_rx,
         start_hidden,
         mock,
         startup_warnings,
     });
+    crate::log!("UI exited");
 }
 
 fn check_updates_cli(hw: &Arc<Mutex<dyn hw::Hardware>>, info: &model::SystemInfo) {
