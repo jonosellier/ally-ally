@@ -1,3 +1,8 @@
+//! GUI subsystem on Windows: no console window on launch/autostart.
+//! Diagnostics go to the log file; --check-updates re-attaches to the
+//! parent console so terminal output still works.
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 //! ally-ally: a fullscreen, controller-first G-Helper-style control app
 //! for the ASUS ROG Ally / ROG Ally X.
 //!
@@ -38,6 +43,16 @@ use app_state::AppState;
 use std::sync::{Arc, Mutex};
 
 fn main() {
+    // GUI subsystem means no console; if launched from a terminal for a
+    // CLI flag, attach to the parent's console so println! is visible.
+    #[cfg(windows)]
+    if std::env::args().any(|a| a == "--check-updates" || a == "--help") {
+        use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+        // SAFETY: no preconditions; fails harmlessly if no parent console.
+        unsafe {
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
     log::init();
     let args: Vec<String> = std::env::args().collect();
     let mock = args.iter().any(|a| a == "--mock") || !cfg!(windows);
