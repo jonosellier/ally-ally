@@ -1,0 +1,130 @@
+<Page
+    x:Class="AllyAllyWidget.MainPage"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:local="using:AllyAllyWidget"
+    xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+    xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+    mc:Ignorable="d"
+    Background="{ThemeResource ApplicationPageBackgroundThemeBrush}">
+
+    <ScrollViewer VerticalScrollBarVisibility="Auto"
+                  HorizontalScrollBarVisibility="Disabled">
+        <StackPanel Padding="16,12,16,16">
+
+            <!-- Header -->
+            <TextBlock Text="ally-ally" FontSize="22" FontWeight="SemiBold" />
+            <TextBlock x:Name="HeaderDetailText"
+                       Text="ROG Ally"
+                       FontSize="13" Opacity="0.75" Margin="0,2,0,0" />
+
+            <!-- Daemon-down banner -->
+            <StackPanel x:Name="DaemonDownPanel" Visibility="Collapsed" Margin="0,14,0,0">
+                <TextBlock Text="Daemon not running — start ally-ally"
+                           FontSize="15" FontWeight="SemiBold" TextWrapping="Wrap" />
+                <TextBlock Text="Quick settings talk to the ally-ally background daemon. Launch ally-ally (or enable its autostart), then retry."
+                           FontSize="13" Opacity="0.75" TextWrapping="Wrap" Margin="0,4,0,0" />
+                <Button x:Name="RetryButton" Content="Retry"
+                        Margin="0,10,0,0" HorizontalAlignment="Stretch"
+                        Click="RetryButton_Click" />
+            </StackPanel>
+
+            <StackPanel x:Name="ControlsPanel">
+                <!-- Performance mode -->
+                <TextBlock Text="PERFORMANCE MODE" Style="{StaticResource SectionLabelStyle}" />
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+                    <RadioButton x:Name="PerfSilent" Grid.Column="0" Content="Silent"
+                                 GroupName="PerfMode" Style="{StaticResource SegmentedRadioStyle}"
+                                 Checked="PerfMode_Checked" />
+                    <RadioButton x:Name="PerfPerformance" Grid.Column="1" Content="Performance"
+                                 GroupName="PerfMode" Style="{StaticResource SegmentedRadioStyle}"
+                                 Checked="PerfMode_Checked" />
+                    <RadioButton x:Name="PerfTurbo" Grid.Column="2" Content="Turbo"
+                                 GroupName="PerfMode" Style="{StaticResource SegmentedRadioStyle}"
+                                 Checked="PerfMode_Checked" />
+                </Grid>
+
+                <!-- TDP -->
+                <Grid Margin="0,14,0,0">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <TextBlock Text="TDP (SPL)" FontSize="13" FontWeight="SemiBold" Opacity="0.75"
+                               VerticalAlignment="Center" />
+                    <TextBlock x:Name="TdpValueText" Grid.Column="1" Text="— W"
+                               FontSize="15" FontWeight="SemiBold" />
+                </Grid>
+                <Slider x:Name="TdpSlider"
+                        Minimum="5" Maximum="30" StepFrequency="1" TickFrequency="5"
+                        TickPlacement="Outside" SnapsTo="StepValues"
+                        ValueChanged="TdpSlider_ValueChanged" />
+                <TextBlock x:Name="CustomLimitsText"
+                           Text="Custom power limits active"
+                           FontSize="12" Opacity="0.75" Visibility="Collapsed" />
+
+                <!-- Refresh rate -->
+                <TextBlock Text="REFRESH RATE" Style="{StaticResource SectionLabelStyle}" />
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+                    <RadioButton x:Name="Refresh60" Grid.Column="0" Content="60 Hz"
+                                 GroupName="RefreshRate" Style="{StaticResource SegmentedRadioStyle}"
+                                 Checked="Refresh_Checked" />
+                    <RadioButton x:Name="Refresh120" Grid.Column="1" Content="120 Hz"
+                                 GroupName="RefreshRate" Style="{StaticResource SegmentedRadioStyle}"
+                                 Checked="Refresh_Checked" />
+                </Grid>
+
+                <!-- Controller mode -->
+                <TextBlock Text="CONTROLLER MODE" Style="{StaticResource SectionLabelStyle}" />
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+                    <RadioButton x:Name="ControllerAuto" Grid.Column="0" Content="Auto"
+                                 GroupName="ControllerMode" Style="{StaticResource SegmentedRadioStyle}"
+                                 Checked="ControllerMode_Checked" />
+                    <RadioButton x:Name="ControllerGamepad" Grid.Column="1" Content="Gamepad"
+                                 GroupName="ControllerMode" Style="{StaticResource SegmentedRadioStyle}"
+                                 Checked="ControllerMode_Checked" />
+                    <RadioButton x:Name="ControllerDesktop" Grid.Column="2" Content="Desktop"
+                                 GroupName="ControllerMode" Style="{StaticResource SegmentedRadioStyle}"
+                                 Checked="ControllerMode_Checked" />
+                </Grid>
+
+                <!-- Battery limit -->
+                <TextBlock Text="BATTERY CHARGE LIMIT" Style="{StaticResource SectionLabelStyle}" />
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+                    <RadioButton x:Name="Battery80" Grid.Column="0" Content="80%"
+                                 GroupName="BatteryLimit" Style="{StaticResource SegmentedRadioStyle}"
+                                 Checked="BatteryLimit_Checked" />
+                    <RadioButton x:Name="Battery100" Grid.Column="1" Content="100%"
+                                 GroupName="BatteryLimit" Style="{StaticResource SegmentedRadioStyle}"
+                                 Checked="BatteryLimit_Checked" />
+                </Grid>
+
+                <Button x:Name="OpenAppButton" Content="Open ally-ally"
+                        Margin="0,18,0,0" HorizontalAlignment="Stretch"
+                        Click="OpenAppButton_Click" />
+            </StackPanel>
+
+            <TextBlock x:Name="StatusText" Text=""
+                       FontSize="12" Opacity="0.75" TextWrapping="Wrap"
+                       Margin="0,12,0,0" />
+        </StackPanel>
+    </ScrollViewer>
+</Page>
