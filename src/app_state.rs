@@ -14,6 +14,8 @@ pub struct AppState {
     pub oem_rx: flume::Receiver<OemEvent>,
     /// "Open the full app" requests from the Game Bar widget (IPC).
     pub open_rx: flume::Receiver<()>,
+    /// Toast messages from background work (startup apply, etc.).
+    pub toast_rx: flume::Receiver<String>,
     pub start_hidden: bool,
     pub mock: bool,
     /// Non-fatal startup warnings to surface in the UI once.
@@ -53,18 +55,29 @@ pub fn apply_all(hw: &Arc<Mutex<dyn Hardware>>, settings: &Settings) -> Vec<Stri
         Ok(h) => h,
         Err(_) => return vec!["hardware lock poisoned".into()],
     };
-    if let Err(e) = hw.apply_profile(settings.active_mode, &profile) {
-        warnings.push(format!("Performance profile: {e:#}"));
+    // Each step is timed in the log: on real hardware some transports
+    // (ATKACPI, HID) can stall, and the log should say which one.
+    macro_rules! step {
+        ($name:literal, $call:expr) => {{
+            let started = std::time::Instant::now();
+            crate::log!("apply_all: {} ...", $name);
+            let result = $call;
+            crate::log!("apply_all: {} done in {:?}", $name, started.elapsed());
+            if let Err(e) = result {
+                warnings.push(format!("{}: {e:#}", $name));
+            }
+        }};
     }
-    if let Err(e) = hw.set_battery_limit(settings.battery_limit) {
-        warnings.push(format!("Battery limit: {e:#}"));
-    }
-    if let Err(e) = hw.apply_controller(settings, effective) {
-        warnings.push(format!("Controller: {e:#}"));
-    }
-    if let Err(e) = hw.set_rgb(&settings.rgb) {
-        warnings.push(format!("RGB: {e:#}"));
-    }
+    step!(
+        "Performance profile",
+        hw.apply_profile(settings.active_mode, &profile)
+    );
+    step!(
+        "Battery limit",
+        hw.set_battery_limit(settings.battery_limit)
+    );
+    step!("Controller", hw.apply_controller(settings, effective));
+    step!("RGB", hw.set_rgb(&settings.rgb));
     // Display: only touch it if it differs, to avoid a mode-set flicker on
     // every startup/resume.
     match hw.display_info() {
