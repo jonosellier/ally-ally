@@ -218,7 +218,9 @@ mod windows_pipe {
     use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
     use windows::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
     use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
-    use windows::Win32::Storage::FileSystem::{PIPE_ACCESS_DUPLEX, ReadFile, WriteFile};
+    use windows::Win32::Storage::FileSystem::{
+        FlushFileBuffers, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
+    };
     use windows::Win32::System::Pipes::{
         ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
         PIPE_TYPE_BYTE, PIPE_WAIT,
@@ -363,12 +365,16 @@ mod windows_pipe {
         }
         if !buf.is_empty() {
             let line = String::from_utf8_lossy(&buf);
+            crate::log!("IPC request: {}", line.trim());
             let mut response = handle_request(&line, settings, hw, open_tx);
             response.push('\n');
             let mut written = 0u32;
             // SAFETY: pipe valid; response buffer valid for the call.
             unsafe {
                 let _ = WriteFile(pipe, Some(response.as_bytes()), Some(&mut written), None);
+                // DisconnectNamedPipe discards unread data; flush so the
+                // client actually receives the response first.
+                let _ = FlushFileBuffers(pipe);
             }
         }
         // SAFETY: closing our own pipe instance after disconnecting.
