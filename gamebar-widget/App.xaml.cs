@@ -26,6 +26,8 @@ namespace AllyAllyWidget
         {
             InitializeComponent();
             Suspending += OnSuspending;
+            UnhandledException += OnUnhandledException;
+            WidgetLog.Write("app constructed");
         }
 
         protected override void OnLaunched(LaunchActivatedEventArgs e)
@@ -71,12 +73,23 @@ namespace AllyAllyWidget
                 if (string.Equals(widgetArgs.AppExtensionId, WidgetExtensionId, StringComparison.Ordinal))
                 {
                     // Retain the widget object for the app's lifetime.
+                    WidgetLog.Write("widget activation: creating XboxGameBarWidget");
                     widget = new XboxGameBarWidget(widgetArgs, Window.Current.CoreWindow, rootFrame);
+                    WidgetLog.Write("widget activation: navigating to MainPage");
                     rootFrame.Navigate(typeof(MainPage), widget);
                 }
             }
 
             Window.Current.Activate();
+        }
+
+        private void OnUnhandledException(object sender, UnhandledExceptionEventArgs e)
+        {
+            // Game Bar shows its own crash screen and nothing else; log the
+            // exception and keep the widget alive so the user sees state
+            // (or our error banner) instead of a dead widget.
+            WidgetLog.Write("UNHANDLED: " + e.Exception);
+            e.Handled = true;
         }
 
         private void OnNavigationFailed(object sender, NavigationFailedEventArgs e)
