@@ -279,7 +279,7 @@ mod windows_pipe {
                             }
                         }
                         Err(e) => {
-                            eprintln!("ally-ally IPC pipe create failed: {e:#}; retrying");
+                            crate::log!("IPC pipe create failed: {e:#}; retrying");
                             std::thread::sleep(std::time::Duration::from_secs(2));
                         }
                     }
