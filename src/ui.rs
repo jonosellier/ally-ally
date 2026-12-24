@@ -2417,6 +2417,7 @@ impl AllyApp {
                 let page = *page;
                 div()
                     .id(gpui::ElementId::named_usize("page", page.index()))
+                    .flex_shrink_0()
                     .min_h(layout.s(52.).max(px(38.)))
                     .flex()
                     .flex_row()
@@ -2666,6 +2667,7 @@ impl AllyApp {
             if let Some(section) = row.section {
                 children.push(
                     div()
+                        .flex_shrink_0()
                         .pt(layout.s(16.))
                         .pb_1()
                         .min_w(px(0.))
@@ -2686,6 +2688,7 @@ impl AllyApp {
                         "row",
                         self.page.index() * 1000 + i,
                     ))
+                    .flex_shrink_0()
                     .flex()
                     .flex_row()
                     .items_center()
@@ -2814,6 +2817,7 @@ impl AllyApp {
                 let is_selected = i == picker.selected;
                 div()
                     .id(gpui::ElementId::named_usize("picker", i))
+                    .flex_shrink_0()
                     .flex()
                     .flex_row()
                     .items_center()
