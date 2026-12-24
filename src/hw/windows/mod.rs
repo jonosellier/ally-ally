@@ -638,19 +638,65 @@ fn available_hz(modes: &[DEVMODEW], width: u32, height: u32) -> Vec<u32> {
 // Controller MCU over HID
 // ---------------------------------------------------------------------------
 
+/// How config reports reach the MCU. Determined by probing at open time:
+/// firmware/interface combinations differ in whether they accept feature
+/// reports or output reports, and at what length — guessing wrong gives
+/// ERROR_INVALID_FUNCTION (0x00000001) from HidD_SetFeature/WriteFile.
+#[derive(Debug, Clone, Copy)]
+enum HidTransport {
+    Feature(usize),
+    Output(usize),
+}
+
+impl HidTransport {
+    fn send(&self, device: &hidapi::HidDevice, report: &[u8]) -> Result<(), hidapi::HidError> {
+        let len = match self {
+            HidTransport::Feature(len) | HidTransport::Output(len) => (*len).max(report.len()),
+        };
+        let mut padded = vec![0u8; len];
+        padded[..report.len()].copy_from_slice(report);
+        match self {
+            HidTransport::Feature(_) => device.send_feature_report(&padded),
+            HidTransport::Output(_) => device.write(&padded).map(|_| ()),
+        }
+    }
+}
+
+/// Candidate transports in preference order. 64 is the documented report
+/// size for the Ally MCU config interface; exact-length and output-report
+/// variants cover firmware that disagrees.
+fn transport_candidates(report_len: usize) -> Vec<HidTransport> {
+    vec![
+        HidTransport::Feature(64),
+        HidTransport::Output(64),
+        HidTransport::Feature(report_len),
+        HidTransport::Output(report_len),
+    ]
+}
+
 /// Open the controller's vendor/config HID interface. The Ally X exposes
 /// several interfaces on one PID (gamepad, keyboard/mouse, vendor); the
 /// vendor collection (usage page 0xFF31, usage 0x0080) is the one that takes
-/// config reports and emits OEM button events, so prefer it.
-fn open_controller_device() -> Result<hidapi::HidDevice> {
+/// config reports and emits OEM button events, so prefer it — but probe
+/// every candidate with the wake report and keep the first interface +
+/// transport that accepts it, logging the enumeration either way.
+fn open_controller_device() -> Result<(hidapi::HidDevice, HidTransport)> {
     let api = hidapi::HidApi::new().context("initialising HID enumeration")?;
-    let mut best: Option<(i32, &hidapi::DeviceInfo)> = None;
+    let mut candidates: Vec<(i32, &hidapi::DeviceInfo)> = Vec::new();
     for info in api.device_list() {
         if info.vendor_id() != asus::hid::ASUS_VID
             || ![asus::hid::ALLY_PID, asus::hid::ALLY_X_PID].contains(&info.product_id())
         {
             continue;
         }
+        crate::log!(
+            "HID candidate: pid={:#06x} usage_page={:#06x} usage={:#06x} interface={} path={}",
+            info.product_id(),
+            info.usage_page(),
+            info.usage(),
+            info.interface_number(),
+            info.path().to_string_lossy()
+        );
         let mut score = 0;
         if info.usage_page() == asus::hid::USAGE_PAGE {
             score += 2;
@@ -658,47 +704,66 @@ fn open_controller_device() -> Result<hidapi::HidDevice> {
         if info.usage() == asus::hid::USAGE {
             score += 1;
         }
-        if best.is_none_or(|(s, _)| score > s) {
-            best = Some((score, info));
-        }
+        candidates.push((score, info));
     }
-    let (_, info) = best.ok_or_else(|| {
-        anyhow!(
+    if candidates.is_empty() {
+        bail!(
             "ROG Ally controller HID device not found (VID {:#06x}, PID {:#06x}/{:#06x}); \
              is the built-in controller enabled?",
             asus::hid::ASUS_VID,
             asus::hid::ALLY_PID,
             asus::hid::ALLY_X_PID
-        )
-    })?;
-    info.open_device(&api)
-        .context("opening the ROG Ally controller HID device")
-}
+        );
+    }
+    candidates.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
 
-/// Feature reports are padded to 64 bytes: hidapi does not expose the
-/// device's max feature-report length, 64 covers the largest report we send
-/// (turbo), and HidD_SetFeature accepts buffers at least the report length.
-/// TODO(verify-on-device): confirm 64 is the Ally MCU's feature-report size
-/// on both PIDs; if a smaller exact length is required, parse the report
-/// descriptor instead.
-const HID_REPORT_LEN: usize = 64;
-
-fn send_report_once(device: &hidapi::HidDevice, report: &[u8]) -> Result<()> {
-    let mut padded = vec![0u8; HID_REPORT_LEN.max(report.len())];
-    padded[..report.len()].copy_from_slice(report);
-    match device.send_feature_report(&padded) {
-        Ok(()) => Ok(()),
-        Err(feature_err) => {
-            // Some firmware/interfaces take config as output reports instead.
-            device.write(report).map(|_| ()).map_err(|write_err| {
-                anyhow!(
-                    "sending HID report {:#04x} to the controller failed \
-                         (feature report: {feature_err}; output report: {write_err})",
-                    report.first().copied().unwrap_or(0)
-                )
-            })
+    let wake = asus::wake_report();
+    let mut last_error = String::new();
+    for (score, info) in candidates {
+        let device = match info.open_device(&api) {
+            Ok(d) => d,
+            Err(e) => {
+                last_error = format!("open {}: {e}", info.path().to_string_lossy());
+                continue;
+            }
+        };
+        for transport in transport_candidates(wake.len()) {
+            match transport.send(&device, &wake) {
+                Ok(()) => {
+                    crate::log!(
+                        "HID config interface: usage_page={:#06x} usage={:#06x} \
+                         interface={} score={score} transport={transport:?}",
+                        info.usage_page(),
+                        info.usage(),
+                        info.interface_number()
+                    );
+                    return Ok((device, transport));
+                }
+                Err(e) => {
+                    last_error = format!(
+                        "usage_page={:#06x} usage={:#06x} interface={} {transport:?}: {e}",
+                        info.usage_page(),
+                        info.usage(),
+                        info.interface_number()
+                    );
+                }
+            }
         }
     }
+    bail!("no HID interface accepted the wake report; last error: {last_error}")
+}
+
+fn send_report_once(
+    device: &hidapi::HidDevice,
+    transport: HidTransport,
+    report: &[u8],
+) -> Result<()> {
+    transport.send(device, report).map_err(|e| {
+        anyhow!(
+            "sending HID report {:#04x} to the controller failed ({transport:?}: {e})",
+            report.first().copied().unwrap_or(0)
+        )
+    })
 }
 
 /// OEM-button listener thread body: read vendor input reports forever,
@@ -707,7 +772,7 @@ fn send_report_once(device: &hidapi::HidDevice, report: &[u8]) -> Result<()> {
 fn oem_listener_loop(tx: flume::Sender<OemEvent>) {
     let mut last_sent: HashMap<String, Instant> = HashMap::new();
     'reopen: loop {
-        let device = match open_controller_device() {
+        let device = match open_controller_device().map(|(device, _)| device) {
             Ok(d) => d,
             Err(e) => {
                 crate::log!("OEM listener: {e:#}; retrying");
@@ -1048,8 +1113,8 @@ fn device_driver_version(set: HDEVINFO, data: &SP_DEVINFO_DATA) -> Option<String
 
 pub struct WindowsHardware {
     atk: Atk,
-    /// Cached controller HID handle; reopened on error.
-    hid: Option<hidapi::HidDevice>,
+    /// Cached controller HID handle + probed transport; reopened on error.
+    hid: Option<(hidapi::HidDevice, HidTransport)>,
     system_info: SystemInfo,
 }
 
@@ -1090,14 +1155,14 @@ impl WindowsHardware {
         if self.hid.is_none() {
             self.hid = Some(open_controller_device()?);
         }
-        let device = self.hid.as_ref().expect("hid just opened");
-        match send_report_once(device, report) {
+        let (device, transport) = self.hid.as_ref().expect("hid just opened");
+        match send_report_once(device, *transport, report) {
             Ok(()) => Ok(()),
             Err(first) => {
                 self.hid = None;
-                let device = open_controller_device().map_err(|_| first)?;
-                let result = send_report_once(&device, report);
-                self.hid = Some(device);
+                let (device, transport) = open_controller_device().map_err(|_| first)?;
+                let result = send_report_once(&device, transport, report);
+                self.hid = Some((device, transport));
                 result
             }
         }
