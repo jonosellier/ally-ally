@@ -2298,7 +2298,8 @@ fn system_rows(app: &AllyApp, settings: &Settings) -> Vec<Row> {
             "Start with Windows",
             Control::Toggle(settings.autostart),
         )
-        .section("Startup"),
+        .section("Startup")
+        .hint("In Xbox Full Screen Experience, also set ally-ally to 'Start at log in' in Windows Settings > Apps > Startup, or Windows defers it until you visit the desktop."),
         Row::new(
             RowId::StartInBackground,
             "Start in background",
