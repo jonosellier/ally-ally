@@ -1,0 +1,56 @@
+[package]
+name = "ally-ally"
+version = "0.1.0"
+edition = "2024"
+description = "A fullscreen, controller-first G-Helper-style control app for the ASUS ROG Ally and ROG Ally X"
+license = "MIT"
+
+[dependencies]
+# GPUI went standalone at 0.3.0 (Dec 2026). Pin exactly: GPUI types are
+# source-specific, and a second copy in the graph breaks type identity.
+gpui = "=0.3.0"
+gpui_platform = { version = "=0.3.0", features = ["font-kit", "wayland", "x11"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+flume = "0.11"
+# Blocking HTTP for the ASUS update API, run on a background thread.
+# proxy-from-env + native-certs: update checks work behind proxies that
+# terminate TLS with an OS-trusted CA, not just on open networks.
+ureq = { version = "2", features = ["json", "proxy-from-env", "native-certs"] }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+
+[target.'cfg(windows)'.dependencies]
+hidapi = "2"
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Pipes",
+    "Win32_System_IO",
+    "Win32_System_Power",
+    "Win32_System_Registry",
+    "Win32_System_Services",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Input_XboxController",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_Graphics_Gdi",
+    "Win32_Devices_Display",
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Devices_Properties",
+    "Win32_Media_Audio",
+    "Win32_Media_Audio_Endpoints",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
+    "Win32_System_Shutdown",
+] }
+
+[profile.release]
+# The Ally is the target; keep the binary lean but don't pay LTO build times
+# in CI for a settings app.
+opt-level = 2
