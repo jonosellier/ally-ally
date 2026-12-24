@@ -1,3 +1,5 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 //! ally-ally installer: a bare bootstrapper exe with controller support.
 //!
 //! Downloads the pinned release zips from GitHub Releases, verifies their
