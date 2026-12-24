@@ -83,7 +83,7 @@ namespace AllyAllyWidget
             Window.Current.Activate();
         }
 
-        private void OnUnhandledException(object sender, UnhandledExceptionEventArgs e)
+        private void OnUnhandledException(object sender, Windows.UI.Xaml.UnhandledExceptionEventArgs e)
         {
             // Game Bar shows its own crash screen and nothing else; log the
             // exception and keep the widget alive so the user sees state
