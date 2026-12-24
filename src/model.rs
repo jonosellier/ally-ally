@@ -715,6 +715,9 @@ pub enum OemAction {
     ToggleControllerMode,
     CycleFpsLimit,
     Screenshot,
+    /// Win+G — open Xbox Game Bar (where the quick-settings widget lives).
+    OpenGameBar,
+    /// Win+Tab — Task View.
     TaskView,
     ShowDesktop,
     OnScreenKeyboard,
@@ -741,6 +744,7 @@ impl OemAction {
             OemAction::ToggleControllerMode => "Toggle controller mode".into(),
             OemAction::CycleFpsLimit => "Cycle FPS limit".into(),
             OemAction::Screenshot => "Screenshot".into(),
+            OemAction::OpenGameBar => "Open Game Bar".into(),
             OemAction::TaskView => "Task View".into(),
             OemAction::ShowDesktop => "Show desktop".into(),
             OemAction::OnScreenKeyboard => "On-screen keyboard".into(),
@@ -768,6 +772,7 @@ impl OemAction {
             OemAction::ToggleControllerMode,
             OemAction::CycleFpsLimit,
             OemAction::Screenshot,
+            OemAction::OpenGameBar,
             OemAction::TaskView,
             OemAction::ShowDesktop,
             OemAction::OnScreenKeyboard,
