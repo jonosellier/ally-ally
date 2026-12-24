@@ -30,7 +30,7 @@ use windows::Win32::Devices::DeviceAndDriverInstallation::{
 use windows::Win32::Devices::Properties::DEVPKEY_Device_DriverVersion;
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_DOES_NOT_EXIST,
-    ERROR_SERVICE_NOT_ACTIVE, GENERIC_READ, GENERIC_WRITE, HANDLE, RECT, WIN32_ERROR,
+    ERROR_SERVICE_NOT_ACTIVE, FreeLibrary, GENERIC_READ, GENERIC_WRITE, HANDLE, RECT, WIN32_ERROR,
 };
 use windows::Win32::Graphics::Gdi::{
     CDS_UPDATEREGISTRY, DEVMODEW, DISPLAY_DEVICE_ACTIVE, DISPLAY_DEVICE_PRIMARY_DEVICE,
@@ -42,6 +42,7 @@ use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows::Win32::System::IO::DeviceIoControl;
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Power::{
     GetSystemPowerStatus, PowerGetActiveScheme, PowerSetActiveScheme, PowerWriteACValueIndex,
     PowerWriteDCValueIndex, SYSTEM_POWER_STATUS,
@@ -401,15 +402,45 @@ fn check_set_result(out: &[u8; 16], device_id: u32) -> Result<()> {
 // ---------------------------------------------------------------------------
 
 // Overlay scheme GUIDs, as used by Windows' power-mode slider and G-Helper.
-// PowerSetActiveOverlayScheme is exported by powrprof.dll but not declared
-// in the windows crate, so declare it here.
 const OVERLAY_BEST_EFFICIENCY: GUID = GUID::from_u128(0x961c_c777_2547_4f9d_8174_7d86_181b_8a7a);
 const OVERLAY_BALANCED: GUID = GUID::from_u128(0);
 const OVERLAY_BEST_PERFORMANCE: GUID = GUID::from_u128(0xded5_74b5_45a0_4f42_8737_4634_5c09_c238);
 
-#[link(name = "powrprof")]
-unsafe extern "system" {
-    fn PowerSetActiveOverlayScheme(overlay_scheme_guid: *const GUID) -> u32;
+/// `PowerSetActiveOverlayScheme` is exported by powrprof.dll but is not in
+/// powrprof.lib (linking it directly fails with LNK1120) and is not declared
+/// in the windows crate, so resolve it at runtime. Returns the Win32 error
+/// code from the call, or an error if the export is unavailable.
+fn set_active_overlay_scheme(overlay: &GUID) -> Result<u32> {
+    type PowerSetActiveOverlayScheme = unsafe extern "system" fn(*const GUID) -> u32;
+    // SAFETY: loading a system DLL by name; handle freed before returning.
+    let module = unsafe { LoadLibraryW(windows::core::w!("powrprof.dll")) }
+        .context("loading powrprof.dll")?;
+    // SAFETY: `module` is a valid loaded-module handle; the name is a
+    // NUL-terminated ASCII string. The returned address, if any, is the
+    // documented-by-usage signature above.
+    let proc = unsafe {
+        GetProcAddress(
+            module,
+            windows::core::PCSTR(b"PowerSetActiveOverlayScheme\0".as_ptr()),
+        )
+    };
+    let result = match proc {
+        Some(addr) => {
+            // SAFETY: addr is the PowerSetActiveOverlayScheme export;
+            // `overlay` is valid for the call.
+            let func: PowerSetActiveOverlayScheme = unsafe { std::mem::transmute(addr) };
+            Ok(unsafe { func(overlay) })
+        }
+        None => Err(anyhow!(
+            "PowerSetActiveOverlayScheme not exported by powrprof.dll on this Windows build"
+        )),
+    };
+    // SAFETY: balancing the LoadLibraryW above; the function pointer is not
+    // used after this point.
+    unsafe {
+        let _ = FreeLibrary(module);
+    }
+    result
 }
 
 /// Processor power-management subgroup / "processor performance boost mode"
@@ -423,8 +454,7 @@ fn apply_windows_power(mode: WindowsPowerMode, cpu_boost: bool) -> Result<()> {
         WindowsPowerMode::Balanced => OVERLAY_BALANCED,
         WindowsPowerMode::BestPerformance => OVERLAY_BEST_PERFORMANCE,
     };
-    // SAFETY: `overlay` is a valid GUID for the duration of the call.
-    let rc = unsafe { PowerSetActiveOverlayScheme(&overlay) };
+    let rc = set_active_overlay_scheme(&overlay)?;
     if rc != 0 {
         bail!(
             "setting Windows power mode {}: {}",
