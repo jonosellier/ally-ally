@@ -98,6 +98,36 @@ impl Layout {
     }
 }
 
+/// Hide/show the native window. Minimize is not enough: in Xbox Full
+/// Screen Experience, minimize/maximize do not change window state
+/// (Microsoft's FSE documentation), so B-hide and close-intercept must
+/// use SW_HIDE, with SW_SHOW on the way back.
+fn set_native_window_visible(window: &Window, visible: bool) {
+    #[cfg(windows)]
+    {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOW, ShowWindow};
+        if let Ok(handle) = window.window_handle() {
+            if let RawWindowHandle::Win32(win32) = handle.as_raw() {
+                // SAFETY: hwnd comes from GPUI's live platform window.
+                unsafe {
+                    let _ = ShowWindow(
+                        HWND(win32.hwnd.get() as *mut core::ffi::c_void),
+                        if visible { SW_SHOW } else { SW_HIDE },
+                    );
+                }
+                return;
+            }
+        }
+        crate::log!("could not get native window handle for visibility change");
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (window, visible);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Pages and rows
 // ---------------------------------------------------------------------------
@@ -389,6 +419,9 @@ struct AllyApp {
     hw: Arc<Mutex<dyn crate::hw::Hardware>>,
     mock: bool,
     visible: bool,
+    /// Set only by System -> Quit, so the close interceptor lets that
+    /// one close through. Shared with the should-close callback.
+    quitting: std::sync::Arc<std::sync::atomic::AtomicBool>,
 
     page: Page,
     selected: [usize; 8],
@@ -463,6 +496,7 @@ impl AllyApp {
             hw,
             mock,
             visible: !start_hidden,
+            quitting: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             page: Page::Performance,
             selected: [0; 8],
             focus,
@@ -486,6 +520,29 @@ impl AllyApp {
             _tasks: Vec::new(),
         };
         app.advance_toast();
+
+        // Closing the window (FSE task-view close, Alt+F4, taskbar close)
+        // must hide to the daemon, not kill it: the OEM/IPC/sensor loops
+        // live in this entity, and a destroyed window takes the process
+        // with it. Only System -> Quit actually exits.
+        {
+            let quitting = app.quitting.clone();
+            let this = cx.weak_entity();
+            window.on_window_should_close(cx, move |window, cx| {
+                if quitting.load(std::sync::atomic::Ordering::SeqCst) {
+                    crate::log!("window close allowed (quit requested)");
+                    return true;
+                }
+                crate::log!("window close intercepted; hiding to daemon");
+                let _ = this.update(cx, |this, _cx| {
+                    this.visible = false;
+                    this.picker = None;
+                });
+                set_native_window_visible(window, false);
+                window.minimize_window();
+                false
+            });
+        }
 
         // Gamepad navigation events.
         app._tasks.push(cx.spawn_in(window, async move |this, cx| {
@@ -691,6 +748,7 @@ impl AllyApp {
 
     fn show_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.visible = true;
+        set_native_window_visible(window, true);
         window.activate_window();
         if !window.is_fullscreen() {
             window.toggle_fullscreen();
@@ -706,6 +764,9 @@ impl AllyApp {
     fn hide_window(&mut self, window: &mut Window) {
         self.visible = false;
         self.picker = None;
+        set_native_window_visible(window, false);
+        // Also minimize for desktop mode, where that is the expected
+        // taskbar behaviour; in FSE it is a no-op and SW_HIDE did the work.
         window.minimize_window();
     }
 
@@ -1345,6 +1406,9 @@ impl AllyApp {
             }
             RowId::Quit => {
                 if adjust == Adjust::Confirm {
+                    crate::log!("quit requested from System page");
+                    self.quitting
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
                     cx.quit();
                 }
             }
