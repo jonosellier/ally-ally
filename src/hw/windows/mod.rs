@@ -61,7 +61,10 @@ use windows::Win32::System::Services::{
     SERVICE_START_PENDING, SERVICE_START_TYPE, SERVICE_STATUS, SERVICE_STATUS_PROCESS,
     SERVICE_STOP, SERVICE_SYSTEM_START, StartServiceW,
 };
-use windows::Win32::System::Threading::GetCurrentProcessId;
+use windows::Win32::System::Threading::{
+    GetCurrentProcessId, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    QueryFullProcessImageNameW,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClassNameW, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsIconic,
     IsWindowVisible,
@@ -74,6 +77,30 @@ pub(crate) fn wide(s: &str) -> Vec<u16> {
 }
 
 /// String from a fixed UTF-16 buffer, stopping at the first NUL.
+/// File name (not full path) of a process's image, if queryable.
+fn process_image_name(pid: u32) -> Option<String> {
+    // SAFETY: OpenProcess with query-limited access; handle closed below.
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let mut buf = [0u16; 512];
+    let mut len = buf.len() as u32;
+    // SAFETY: buf/len valid for the call; handle is live.
+    let result = unsafe {
+        QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            windows::core::PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+    };
+    // SAFETY: closing our own handle.
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    result.ok()?;
+    let path = String::from_utf16_lossy(&buf[..len as usize]);
+    path.rsplit(['\\', '/']).next().map(|n| n.to_string())
+}
+
 fn wide_buf_to_string(buf: &[u16]) -> String {
     let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
     String::from_utf16_lossy(&buf[..end]).trim().to_string()
@@ -1674,7 +1701,13 @@ impl Hardware for WindowsHardware {
         unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
         // SAFETY: no arguments.
         if pid == unsafe { GetCurrentProcessId() } {
-            return false; // our own UI
+            return false; // the daemon itself
+        }
+        if process_image_name(pid).is_some_and(|name| {
+            name.eq_ignore_ascii_case("ally-ally.exe")
+                || name.eq_ignore_ascii_case("ally-ally-daemon.exe")
+        }) {
+            return false; // our own UI (separate process since the split)
         }
         // SAFETY: hwnd is live; both are pure queries.
         if unsafe { IsIconic(hwnd) }.as_bool() || !unsafe { IsWindowVisible(hwnd) }.as_bool() {
