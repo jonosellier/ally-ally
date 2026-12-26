@@ -1,25 +1,46 @@
-//! Shared application state handed to the UI, plus the "apply settings to
-//! hardware" logic used at startup, on resume/power change, and after edits.
+//! Shared daemon state plus the "apply settings to hardware" logic used at
+//! startup, on resume/power change, and after edits (UI or widget).
 
-use crate::asus::OemEvent;
 use crate::hw::Hardware;
-use crate::input::NavEvent;
+use crate::ipc::ApplyKind;
 use crate::model::{ControllerMode, Settings};
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
-pub struct AppState {
+/// Everything the daemon owns and IPC handlers operate on. The UI client
+/// never sees this; it talks to the daemon over the pipe.
+#[derive(Clone)]
+pub struct DaemonShared {
     pub settings: Arc<Mutex<Settings>>,
     pub hw: Arc<Mutex<dyn Hardware>>,
-    pub nav_rx: flume::Receiver<NavEvent>,
-    pub oem_rx: flume::Receiver<OemEvent>,
-    /// "Open the full app" requests from the Game Bar widget (IPC).
-    pub open_rx: flume::Receiver<()>,
-    /// Toast messages from background work (startup apply, etc.).
-    pub toast_rx: flume::Receiver<String>,
-    pub start_hidden: bool,
+    /// Warnings queued for the UI (startup apply, OEM action messages,
+    /// resume/power re-apply). Drained by `get_full_state`.
+    pub warnings: Arc<Mutex<VecDeque<String>>>,
+    /// `quit_daemon` IPC op signals here; daemon main exits.
+    pub quit_tx: flume::Sender<()>,
     pub mock: bool,
-    /// Non-fatal startup warnings to surface in the UI once.
-    pub startup_warnings: Vec<String>,
+}
+
+impl DaemonShared {
+    pub fn queue_warning(&self, message: impl Into<String>) {
+        let message = message.into();
+        crate::log!("warning queued for UI: {message}");
+        if let Ok(mut queue) = self.warnings.lock() {
+            // Cap so a daemon running for weeks without the UI opening
+            // doesn't accumulate unbounded toasts.
+            while queue.len() >= 32 {
+                queue.pop_front();
+            }
+            queue.push_back(message);
+        }
+    }
+
+    pub fn drain_warnings(&self) -> Vec<String> {
+        match self.warnings.lock() {
+            Ok(mut queue) => queue.drain(..).collect(),
+            Err(poisoned) => poisoned.into_inner().drain(..).collect(),
+        }
+    }
 }
 
 /// Resolve the controller mode to actually write to firmware. `Auto` uses
@@ -42,6 +63,66 @@ pub fn effective_controller_mode(
         }
         other => other,
     }
+}
+
+/// Apply one aspect of `settings` after an edit, mirroring what the UI's
+/// per-row apply used to do in-process. Returns warning strings.
+pub fn apply_kind(
+    hw: &Arc<Mutex<dyn Hardware>>,
+    settings: &Settings,
+    apply: ApplyKind,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let mut hw = match hw.lock() {
+        Ok(h) => h,
+        Err(_) => return vec!["hardware lock poisoned".into()],
+    };
+    let result = match apply {
+        ApplyKind::None => Ok(()),
+        ApplyKind::Profile => {
+            let profile = settings.profile(settings.active_mode);
+            hw.apply_profile(settings.active_mode, &profile)
+        }
+        ApplyKind::Controller => {
+            // Effective mode needs the foreground heuristic, which needs
+            // the hw lock we already hold — resolve inline.
+            let effective = match settings.controller_mode {
+                ControllerMode::Auto => {
+                    if hw.foreground_is_fullscreen_app() {
+                        ControllerMode::Gamepad
+                    } else {
+                        ControllerMode::Mouse
+                    }
+                }
+                other => other,
+            };
+            hw.apply_controller(settings, effective)
+        }
+        ApplyKind::Rgb => hw.set_rgb(&settings.rgb),
+        ApplyKind::BatteryLimit => hw.set_battery_limit(settings.battery_limit),
+        ApplyKind::Refresh | ApplyKind::Resolution => {
+            let on_ac = hw.sensors().map(|s| s.on_ac).unwrap_or(true);
+            let target_hz = settings.refresh.target_hz(on_ac);
+            if apply == ApplyKind::Resolution {
+                let (w, h) = settings.resolution.size();
+                hw.set_resolution(w, h, target_hz)
+            } else {
+                hw.set_refresh_hz(target_hz)
+            }
+        }
+    };
+    if let Err(e) = result {
+        let label = match apply {
+            ApplyKind::Profile => "Performance profile",
+            ApplyKind::Controller => "Controller",
+            ApplyKind::Rgb => "Lighting",
+            ApplyKind::BatteryLimit => "Battery limit",
+            ApplyKind::Refresh | ApplyKind::Resolution => "Display",
+            ApplyKind::None => "Apply",
+        };
+        warnings.push(format!("{label}: {e:#}"));
+    }
+    warnings
 }
 
 /// Push everything in `settings` to the hardware. Returns human-readable
