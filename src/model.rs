@@ -987,7 +987,8 @@ pub struct Settings {
     /// Stop the Armoury Crate / ASUS services on startup so ally-ally owns
     /// the OEM buttons. Needs admin; see docs.
     pub stop_asus_services: bool,
-    /// Start hidden in the background (for autostart).
+    /// Legacy: pre-split start-hidden flag. Kept so existing configs
+    /// load; the daemon is always background and the UI always shows.
     pub start_in_background: bool,
 }
 
@@ -1058,7 +1059,7 @@ impl Default for Settings {
 }
 
 /// Live sensor snapshot for the header / System page.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct Sensors {
     pub cpu_temp_c: Option<f32>,
     pub gpu_temp_c: Option<f32>,
@@ -1071,7 +1072,7 @@ pub struct Sensors {
     pub battery_w: Option<f32>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SystemInfo {
     pub model: AllyModel,
     pub model_string: String,
@@ -1079,7 +1080,7 @@ pub struct SystemInfo {
     pub cpu_name: String,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct DisplayInfo {
     pub width: u32,
     pub height: u32,
