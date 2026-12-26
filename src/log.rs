@@ -30,11 +30,18 @@ pub fn log_dir() -> PathBuf {
 /// hook that records panics, and write the startup banner. Returns the log
 /// file path (also printed to stderr).
 pub fn init() -> PathBuf {
+    init_named("ally-ally")
+}
+
+/// Like [`init`] but with a distinct file prefix, so the daemon and UI
+/// (separate processes) don't interleave in one file:
+/// `ally-ally-daemon-YYYY-MM-DD.log` vs `ally-ally-YYYY-MM-DD.log`.
+pub fn init_named(prefix: &str) -> PathBuf {
     let dir = log_dir();
     let _ = std::fs::create_dir_all(&dir);
     prune_old_logs(&dir);
     let today = chrono::Local::now().format("%Y-%m-%d");
-    let path = dir.join(format!("ally-ally-{today}.log"));
+    let path = dir.join(format!("{prefix}-{today}.log"));
     if let Ok(mut slot) = LOG_FILE.lock() {
         *slot = Some(path.clone());
     }
@@ -46,7 +53,7 @@ pub fn init() -> PathBuf {
     }));
 
     log_line(&format!(
-        "ally-ally {} starting (pid {}, args: {:?})",
+        "{prefix} {} starting (pid {}, args: {:?})",
         env!("CARGO_PKG_VERSION"),
         std::process::id(),
         std::env::args().skip(1).collect::<Vec<_>>()
