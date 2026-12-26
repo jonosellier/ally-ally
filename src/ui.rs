@@ -1,23 +1,20 @@
-//! Fullscreen, controller-first GPUI interface.
+//! Fullscreen, controller-first GPUI interface — a client of the
+//! ally-ally daemon (`ally-ally-daemon.exe`), which owns settings,
+//! hardware, OEM buttons, and IPC. This process only renders and sends
+//! edits over the pipe; closing it (B, FSE task-view close, Alt+F4)
+//! never stops the daemon.
 //!
 //! Navigation is our own state machine (selected page + selected row), fed
-//! by three sources that all converge on [`AllyApp::handle_nav`]:
-//! - `NavEvent`s from the gamepad poller (`input.rs`, XInput on Windows),
-//! - keyboard fallback on the root div (arrows/Enter/Esc/Tab/Q/E) — which
-//!   is also what the built-in controller emits in desktop/mouse mode,
-//! - mouse clicks on rows / sidebar entries.
-//!
-//! The same entity owns the daemon loops: OEM-button events, a 1 s sensor
-//! poll (header, AC-change auto-switch, resume detection, controller Auto
-//! re-evaluation). B hides the window instead of quitting; the process is
-//! the daemon, so `QuitMode::Explicit` and quit only from the System page.
+//! by `NavEvent`s from the gamepad poller (`input.rs`, XInput on Windows),
+//! keyboard fallback on the root div, and mouse clicks. State comes from
+//! the daemon: fetched at launch, polled every second (sensors, header,
+//! queued warnings as toasts), and returned with every edit. All IPC runs
+//! on a single worker thread so the UI never blocks on hardware.
 
-use crate::actions::{self, ActionOutcome};
-use crate::app_state::{self, AppState};
-use crate::asus::OemEvent;
-use crate::config;
+use crate::client;
 use crate::hw::ServiceState;
 use crate::input::{NavButton, NavEvent};
+use crate::ipc::{ApplyKind as Apply, FullState, HwAction};
 use crate::model::{
     Binding, ControlId, ControllerMode, DisplayInfo, FanPreset, OemAction, OemButton, PerfMode,
     RefreshMode, Resolution, RgbMode, Sensors, Settings, SystemInfo, WindowsPowerMode,
@@ -28,7 +25,6 @@ use gpui::{
     TaskExt, Window, WindowBounds, WindowOptions, div, prelude::*, px, rgb, size,
 };
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 // ---------------------------------------------------------------------------
@@ -95,36 +91,6 @@ impl Layout {
 
     fn narrow(&self) -> bool {
         self.width < 1150.
-    }
-}
-
-/// Hide/show the native window. Minimize is not enough: in Xbox Full
-/// Screen Experience, minimize/maximize do not change window state
-/// (Microsoft's FSE documentation), so B-hide and close-intercept must
-/// use SW_HIDE, with SW_SHOW on the way back.
-fn set_native_window_visible(window: &Window, visible: bool) {
-    #[cfg(windows)]
-    {
-        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        use windows::Win32::Foundation::HWND;
-        use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOW, ShowWindow};
-        if let Ok(handle) = <Window as HasWindowHandle>::window_handle(window) {
-            if let RawWindowHandle::Win32(win32) = handle.as_raw() {
-                // SAFETY: hwnd comes from GPUI's live platform window.
-                unsafe {
-                    let _ = ShowWindow(
-                        HWND(win32.hwnd.get() as *mut core::ffi::c_void),
-                        if visible { SW_SHOW } else { SW_HIDE },
-                    );
-                }
-                return;
-            }
-        }
-        crate::log!("could not get native window handle for visibility change");
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (window, visible);
     }
 }
 
@@ -240,7 +206,6 @@ enum RowId {
     StopServices,
     RestoreServices,
     Autostart,
-    StartInBackground,
     StopAsusOnStartup,
     Vram,
     BootSound,
@@ -398,30 +363,113 @@ impl UpdatesState {
     }
 }
 
-/// Which hardware call follows a settings mutation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Apply {
-    None,
-    Profile,
-    Controller,
-    Rgb,
-    BatteryLimit,
-    Refresh,
-    Resolution,
-}
-
 // ---------------------------------------------------------------------------
 // The app entity
 // ---------------------------------------------------------------------------
 
+/// Handed to the UI by the `ally-ally` bin: nav channel, mock flag, the
+/// daemon state fetched at launch (if reachable), and startup warnings.
+pub struct UiState {
+    pub nav_rx: flume::Receiver<NavEvent>,
+    pub mock: bool,
+    pub initial_state: Option<FullState>,
+    pub startup_warnings: Vec<String>,
+}
+
+/// Work for the single IPC worker thread. Serialised so edits, hardware
+/// actions, and polls can't interleave into stale-state overwrites.
+enum Job {
+    Poll,
+    Update(Settings, Apply),
+    Hw {
+        action: HwAction,
+        success: Option<String>,
+        error_prefix: &'static str,
+    },
+}
+
+enum JobResult {
+    State(Box<FullState>),
+    Updated {
+        full: Option<Box<FullState>>,
+        warnings: Vec<String>,
+    },
+    HwDone {
+        full: Option<Box<FullState>>,
+        success: Option<String>,
+    },
+    Failed(String),
+    PollFailed(String),
+}
+
+fn spawn_ipc_worker(mock: bool) -> (flume::Sender<Job>, flume::Receiver<JobResult>) {
+    let (job_tx, job_rx) = flume::unbounded::<Job>();
+    let (result_tx, result_rx) = flume::unbounded::<JobResult>();
+    std::thread::Builder::new()
+        .name("ally-ally-ui-ipc".into())
+        .spawn(move || {
+            let mut last_ensure: Option<Instant> = None;
+            while let Ok(job) = job_rx.recv() {
+                let result = match job {
+                    Job::Poll => match client::get_full_state() {
+                        Ok(state) => JobResult::State(Box::new(state)),
+                        Err(e) => {
+                            // Daemon died (or never started): try to
+                            // respawn it, at most every 5 s.
+                            let due =
+                                last_ensure.is_none_or(|t| t.elapsed() >= Duration::from_secs(5));
+                            if due {
+                                last_ensure = Some(Instant::now());
+                                crate::log!("daemon poll failed ({e:#}); ensuring daemon");
+                                match client::ensure_daemon(mock)
+                                    .and_then(|()| client::get_full_state())
+                                {
+                                    Ok(state) => JobResult::State(Box::new(state)),
+                                    Err(e2) => JobResult::PollFailed(format!("{e2:#}")),
+                                }
+                            } else {
+                                JobResult::PollFailed(format!("{e:#}"))
+                            }
+                        }
+                    },
+                    Job::Update(settings, apply) => {
+                        match client::update_settings(&settings, apply) {
+                            Ok(response) => JobResult::Updated {
+                                full: response.full_state.map(Box::new),
+                                warnings: response.warnings,
+                            },
+                            Err(e) => JobResult::Failed(format!("Saving settings: {e:#}")),
+                        }
+                    }
+                    Job::Hw {
+                        action,
+                        success,
+                        error_prefix,
+                    } => match client::hw_action(&action) {
+                        Ok(response) => JobResult::HwDone {
+                            full: response.full_state.map(Box::new),
+                            success,
+                        },
+                        Err(e) => JobResult::Failed(format!("{error_prefix}: {e:#}")),
+                    },
+                };
+                if result_tx.send(result).is_err() {
+                    break;
+                }
+            }
+        })
+        .expect("spawning UI IPC worker");
+    (job_tx, result_rx)
+}
+
 struct AllyApp {
-    settings: Arc<Mutex<Settings>>,
-    hw: Arc<Mutex<dyn crate::hw::Hardware>>,
+    /// Local copy of daemon settings; edits mutate this, then ship the
+    /// whole thing via `update_settings`.
+    settings: Settings,
     mock: bool,
-    visible: bool,
-    /// Set only by System -> Quit, so the close interceptor lets that
-    /// one close through. Shared with the should-close callback.
-    quitting: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    config_path: String,
+    daemon_connected: bool,
+    jobs: flume::Sender<Job>,
 
     page: Page,
     selected: [usize; 8],
@@ -444,59 +492,30 @@ struct AllyApp {
     secondary_layer: bool,
 
     clock: String,
-    last_ac: Option<bool>,
-    last_tick: Instant,
-    last_auto_check: Instant,
-    last_effective_mode: Option<ControllerMode>,
 
     _tasks: Vec<Task<()>>,
 }
 
 impl AllyApp {
-    fn new(state: AppState, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let AppState {
-            settings,
-            hw,
+    fn new(state: UiState, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let UiState {
             nav_rx,
-            oem_rx,
-            open_rx,
-            toast_rx,
-            start_hidden,
             mock,
+            initial_state,
             startup_warnings,
         } = state;
 
-        let (system, sensors, display, services, services_error) = match hw.lock() {
-            Ok(mut h) => {
-                let system = h.system_info();
-                let sensors = h.sensors().unwrap_or_default();
-                let display = h.display_info().ok();
-                let (services, services_error) = match h.asus_services() {
-                    Ok(list) => (list, None),
-                    Err(e) => (Vec::new(), Some(format!("{e:#}"))),
-                };
-                (system, sensors, display, services, services_error)
-            }
-            Err(_) => (
-                SystemInfo::default(),
-                Sensors::default(),
-                None,
-                Vec::new(),
-                Some("hardware lock poisoned".into()),
-            ),
-        };
-
         let focus = cx.focus_handle();
-        if !start_hidden {
-            focus.focus(window, cx);
-        }
+        focus.focus(window, cx);
+
+        let (jobs, job_results) = spawn_ipc_worker(mock);
 
         let mut app = AllyApp {
-            settings,
-            hw,
+            settings: Settings::default(),
             mock,
-            visible: !start_hidden,
-            quitting: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            config_path: String::new(),
+            daemon_connected: false,
+            jobs,
             page: Page::Performance,
             selected: [0; 8],
             focus,
@@ -505,44 +524,20 @@ impl AllyApp {
             picker: None,
             toast: None,
             toast_queue: startup_warnings.into(),
-            system,
-            sensors,
-            display,
-            services,
-            services_error,
+            system: SystemInfo::default(),
+            sensors: Sensors::default(),
+            display: None,
+            services: Vec::new(),
+            services_error: None,
             updates: UpdatesState::NotChecked,
             secondary_layer: false,
             clock: clock_now(),
-            last_ac: None,
-            last_tick: Instant::now(),
-            last_auto_check: Instant::now(),
-            last_effective_mode: None,
             _tasks: Vec::new(),
         };
-        app.advance_toast();
-
-        // Closing the window (FSE task-view close, Alt+F4, taskbar close)
-        // must hide to the daemon, not kill it: the OEM/IPC/sensor loops
-        // live in this entity, and a destroyed window takes the process
-        // with it. Only System -> Quit actually exits.
-        {
-            let quitting = app.quitting.clone();
-            let this = cx.weak_entity();
-            window.on_window_should_close(cx, move |window, cx| {
-                if quitting.load(std::sync::atomic::Ordering::SeqCst) {
-                    crate::log!("window close allowed (quit requested)");
-                    return true;
-                }
-                crate::log!("window close intercepted; hiding to daemon");
-                let _ = this.update(cx, |this, _cx| {
-                    this.visible = false;
-                    this.picker = None;
-                });
-                set_native_window_visible(window, false);
-                window.minimize_window();
-                false
-            });
+        if let Some(full) = initial_state {
+            app.apply_full_state(full);
         }
+        app.advance_toast();
 
         // Gamepad navigation events.
         app._tasks.push(cx.spawn_in(window, async move |this, cx| {
@@ -559,44 +554,12 @@ impl AllyApp {
             }
         }));
 
-        // OEM button events (the daemon half).
+        // IPC worker results.
         app._tasks.push(cx.spawn_in(window, async move |this, cx| {
-            while let Ok(event) = oem_rx.recv_async().await {
-                if this
-                    .update_in(cx, |this, window, cx| {
-                        this.handle_oem(event, window, cx);
-                        cx.notify();
-                    })
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        }));
-
-        // Game Bar widget asking the daemon to open the full app.
-        // Always show (never toggle-hide): the widget's button means
-        // "open", unlike an OEM button bound to OpenApp.
-        app._tasks.push(cx.spawn_in(window, async move |this, cx| {
-            while open_rx.recv_async().await.is_ok() {
-                if this
-                    .update_in(cx, |this, window, cx| {
-                        this.show_window(window, cx);
-                        cx.notify();
-                    })
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        }));
-
-        // Background startup-apply warnings -> toast queue.
-        app._tasks.push(cx.spawn_in(window, async move |this, cx| {
-            while let Ok(message) = toast_rx.recv_async().await {
+            while let Ok(result) = job_results.recv_async().await {
                 if this
                     .update_in(cx, |this, _, cx| {
-                        this.toast(message);
+                        this.handle_job_result(result);
                         cx.notify();
                     })
                     .is_err()
@@ -606,13 +569,13 @@ impl AllyApp {
             }
         }));
 
-        // 1 s sensor / daemon poll.
+        // 1 s poll: clock, toast expiry, daemon state.
         app._tasks.push(cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
                 if this
-                    .update_in(cx, |this, window, cx| {
-                        this.tick(window, cx);
+                    .update_in(cx, |this, _, cx| {
+                        this.tick();
                         cx.notify();
                     })
                     .is_err()
@@ -625,107 +588,77 @@ impl AllyApp {
         app
     }
 
-    // -- settings / hardware helpers ---------------------------------------
+    // -- daemon state --------------------------------------------------------
+
+    fn apply_full_state(&mut self, full: FullState) {
+        self.settings = full.settings;
+        self.system = full.system;
+        self.sensors = full.sensors;
+        self.display = full.display;
+        self.services = full.services;
+        self.services_error = full.services_error;
+        self.mock = full.mock;
+        self.config_path = full.config_path;
+        self.daemon_connected = true;
+        for warning in full.warnings {
+            self.toast(warning);
+        }
+    }
+
+    fn handle_job_result(&mut self, result: JobResult) {
+        match result {
+            JobResult::State(full) => self.apply_full_state(*full),
+            JobResult::Updated { full, warnings } => {
+                if let Some(full) = full {
+                    self.apply_full_state(*full);
+                }
+                if !warnings.is_empty() {
+                    self.toast(warnings.join("; "));
+                }
+            }
+            JobResult::HwDone { full, success } => {
+                if let Some(full) = full {
+                    self.apply_full_state(*full);
+                }
+                if let Some(message) = success {
+                    self.toast(message);
+                }
+            }
+            JobResult::Failed(message) => {
+                crate::log!("IPC job failed: {message}");
+                self.toast(message);
+            }
+            JobResult::PollFailed(message) => {
+                if self.daemon_connected {
+                    crate::log!("daemon connection lost: {message}");
+                    self.toast("Daemon connection lost — retrying…");
+                }
+                self.daemon_connected = false;
+            }
+        }
+    }
 
     fn settings_snapshot(&self) -> Settings {
-        match self.settings.lock() {
-            Ok(s) => s.clone(),
-            Err(poisoned) => poisoned.into_inner().clone(),
-        }
+        self.settings.clone()
     }
 
-    /// Mutate settings, persist, then apply to hardware. Errors surface as
-    /// toasts; nothing here unwraps a lock or a hardware result.
+    /// Mutate local settings, then ship them to the daemon to persist +
+    /// apply. The returned full state replaces the local copy.
     fn commit(&mut self, mutate: impl FnOnce(&mut Settings), apply: Apply) {
-        let snapshot = {
-            let mut guard = match self.settings.lock() {
-                Ok(g) => g,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            mutate(&mut guard);
-            guard.clone()
-        };
-        let mut warnings = Vec::new();
-        if let Some(w) = app_state::save_settings(&snapshot) {
-            warnings.push(w);
-        }
-        warnings.extend(self.apply(apply, &snapshot));
-        if !warnings.is_empty() {
-            self.toast(warnings.join("; "));
-        }
+        mutate(&mut self.settings);
+        let _ = self.jobs.send(Job::Update(self.settings.clone(), apply));
     }
 
-    fn apply(&mut self, apply: Apply, settings: &Settings) -> Vec<String> {
-        let mut warnings = Vec::new();
-        match apply {
-            Apply::None => {}
-            Apply::Profile => {
-                let profile = settings.profile(settings.active_mode);
-                if let Err(e) = self.with_hw(|h| h.apply_profile(settings.active_mode, &profile)) {
-                    warnings.push(format!("Performance profile: {e}"));
-                }
-            }
-            Apply::Controller => {
-                let effective = app_state::effective_controller_mode(&self.hw, settings);
-                self.last_effective_mode = Some(effective);
-                if let Err(e) = self.with_hw(|h| h.apply_controller(settings, effective)) {
-                    warnings.push(format!("Controller: {e}"));
-                }
-            }
-            Apply::Rgb => {
-                if let Err(e) = self.with_hw(|h| h.set_rgb(&settings.rgb)) {
-                    warnings.push(format!("Lighting: {e}"));
-                }
-            }
-            Apply::BatteryLimit => {
-                if let Err(e) = self.with_hw(|h| h.set_battery_limit(settings.battery_limit)) {
-                    warnings.push(format!("Battery limit: {e}"));
-                }
-            }
-            Apply::Refresh | Apply::Resolution => {
-                let on_ac = self.sensors.on_ac;
-                let target_hz = settings.refresh.target_hz(on_ac);
-                let result = if apply == Apply::Resolution {
-                    let (w, h) = settings.resolution.size();
-                    self.with_hw(|hw| hw.set_resolution(w, h, target_hz))
-                } else {
-                    self.with_hw(|hw| hw.set_refresh_hz(target_hz))
-                };
-                if let Err(e) = result {
-                    warnings.push(format!("Display: {e}"));
-                }
-                self.refresh_display();
-            }
-        }
-        warnings
+    fn hw_action(&mut self, action: HwAction, success: Option<String>, error_prefix: &'static str) {
+        let _ = self.jobs.send(Job::Hw {
+            action,
+            success,
+            error_prefix,
+        });
     }
 
-    /// Run a hardware call, flattening lock poisoning and anyhow errors
-    /// into a display string.
-    fn with_hw<T>(
-        &self,
-        f: impl FnOnce(&mut dyn crate::hw::Hardware) -> anyhow::Result<T>,
-    ) -> Result<T, String> {
-        match self.hw.lock() {
-            Ok(mut h) => f(&mut *h).map_err(|e| format!("{e:#}")),
-            Err(_) => Err("hardware lock poisoned".into()),
-        }
-    }
-
-    fn refresh_display(&mut self) {
-        if let Ok(info) = self.with_hw(|h| h.display_info()) {
-            self.display = Some(info);
-        }
-    }
-
-    fn refresh_services(&mut self) {
-        match self.with_hw(|h| h.asus_services()) {
-            Ok(list) => {
-                self.services = list;
-                self.services_error = None;
-            }
-            Err(e) => self.services_error = Some(e),
-        }
+    fn refresh_from_daemon(&mut self) {
+        let _ = self.jobs.send(Job::Poll);
     }
 
     // -- toast --------------------------------------------------------------
@@ -744,140 +677,16 @@ impl AllyApp {
             .map(|m| (m, Instant::now() + Duration::from_secs(3)));
     }
 
-    // -- window visibility ---------------------------------------------------
-
-    fn show_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.visible = true;
-        set_native_window_visible(window, true);
-        window.activate_window();
-        if !window.is_fullscreen() {
-            window.toggle_fullscreen();
-        }
-        self.focus.focus(window, cx);
-        // Sensors/display may have changed while hidden.
-        if let Ok(s) = self.with_hw(|h| h.sensors()) {
-            self.sensors = s;
-        }
-        self.refresh_display();
-    }
-
-    fn hide_window(&mut self, window: &mut Window) {
-        self.visible = false;
-        self.picker = None;
-        set_native_window_visible(window, false);
-        // Also minimize for desktop mode, where that is the expected
-        // taskbar behaviour; in FSE it is a no-op and SW_HIDE did the work.
-        window.minimize_window();
-    }
-
-    fn toggle_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.visible {
-            self.hide_window(window);
-        } else {
-            self.show_window(window, cx);
-        }
-    }
-
-    // -- daemon --------------------------------------------------------------
-
-    fn handle_oem(&mut self, event: OemEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let button = match event {
-            OemEvent::Pressed(button) => button,
-            OemEvent::ArmouryHeld => {
-                // Long-press of the ROG button: only acts if the user
-                // has explicitly bound that button to OpenApp (nothing
-                // is bound by default).
-                if self.settings_snapshot().oem_action(OemButton::ArmouryCrate)
-                    == OemAction::OpenApp
-                {
-                    self.toggle_window(window, cx);
-                }
-                return;
-            }
-            OemEvent::Released | OemEvent::Other(_) => return,
-        };
-        let action = self.settings_snapshot().oem_action(button);
-        match actions::execute_oem_action(&action, &self.settings, &self.hw) {
-            ActionOutcome::None => {}
-            ActionOutcome::OpenApp => self.toggle_window(window, cx),
-            // A toast must not pop the UI open over a game.
-            ActionOutcome::Message(message) => self.toast(message),
-        }
-    }
-
-    fn tick(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {
-        let now = Instant::now();
-        let gap = now.duration_since(self.last_tick);
-        self.last_tick = now;
+    fn tick(&mut self) {
         self.clock = clock_now();
-
         if self
             .toast
             .as_ref()
-            .is_some_and(|(_, expiry)| now >= *expiry)
+            .is_some_and(|(_, expiry)| Instant::now() >= *expiry)
         {
             self.advance_toast();
         }
-
-        // Resume from sleep: firmware forgets TDP/bindings/etc.
-        if gap > Duration::from_secs(5) {
-            let warnings = actions::reapply(&self.settings, &self.hw);
-            if !warnings.is_empty() {
-                self.toast(format!("After resume: {}", warnings.join("; ")));
-            }
-            self.last_ac = None; // re-evaluate power source below
-        }
-
-        if let Ok(sensors) = self.with_hw(|h| h.sensors()) {
-            let ac_changed = self.last_ac.is_some_and(|prev| prev != sensors.on_ac);
-            self.sensors = sensors;
-            if ac_changed {
-                self.on_power_source_changed(sensors.on_ac);
-            }
-            self.last_ac = Some(sensors.on_ac);
-        }
-
-        // Controller Auto: flip gamepad/desktop as fullscreen apps come
-        // and go. Checked every ~2 s; only writes on an actual flip.
-        if now.duration_since(self.last_auto_check) >= Duration::from_secs(2) {
-            self.last_auto_check = now;
-            let settings = self.settings_snapshot();
-            if settings.controller_mode == ControllerMode::Auto {
-                let effective = app_state::effective_controller_mode(&self.hw, &settings);
-                if self.last_effective_mode != Some(effective) {
-                    self.last_effective_mode = Some(effective);
-                    if let Err(e) = self.with_hw(|h| h.apply_controller(&settings, effective)) {
-                        self.toast(format!("Controller: {e}"));
-                    }
-                }
-            }
-        }
-    }
-
-    fn on_power_source_changed(&mut self, on_ac: bool) {
-        let settings = self.settings_snapshot();
-        if settings.auto_switch_power {
-            let target = if on_ac {
-                settings.mode_on_ac
-            } else {
-                settings.mode_on_battery
-            };
-            if target != settings.active_mode {
-                self.commit(|s| s.active_mode = target, Apply::Profile);
-                self.toast(format!(
-                    "{} — performance: {}",
-                    if on_ac { "Plugged in" } else { "On battery" },
-                    target.label()
-                ));
-            }
-        }
-        // Refresh Auto (120 on AC / 60 on battery) and anything else the
-        // firmware resets on a power transition.
-        let warnings = app_state::apply_all(&self.hw, &self.settings_snapshot());
-        if !warnings.is_empty() {
-            self.toast(warnings.join("; "));
-        }
-        self.refresh_display();
+        self.refresh_from_daemon();
     }
 }
 
@@ -939,11 +748,6 @@ impl AllyApp {
             self.handle_picker_nav(button, cx);
             return;
         }
-        // Nav events while hidden: the pad belongs to the game/desktop.
-        // (Keyboard events can't arrive while minimized anyway.)
-        if !self.visible {
-            return;
-        }
         match button {
             NavButton::Up | NavButton::Down => {
                 let rows = self.rows();
@@ -962,7 +766,11 @@ impl AllyApp {
             NavButton::Left => self.adjust_selected(Adjust::Left, window, cx),
             NavButton::Right => self.adjust_selected(Adjust::Right, window, cx),
             NavButton::Confirm => self.adjust_selected(Adjust::Confirm, window, cx),
-            NavButton::Back => self.hide_window(window),
+            // B closes the UI only; the daemon keeps running.
+            NavButton::Back => {
+                crate::log!("B pressed; closing UI (daemon keeps running)");
+                cx.quit();
+            }
             NavButton::PrevPage => self.switch_page(-1),
             NavButton::NextPage => self.switch_page(1),
             NavButton::Menu | NavButton::View => {}
@@ -971,11 +779,8 @@ impl AllyApp {
 
     fn switch_page(&mut self, dir: i32) {
         self.page = self.page.shifted(dir);
-        if self.page == Page::System {
-            self.refresh_services();
-        }
-        if self.page == Page::Display {
-            self.refresh_display();
+        if matches!(self.page, Page::System | Page::Display) {
+            self.refresh_from_daemon();
         }
         let rows = self.rows();
         self.scroll_to_selected(&rows);
@@ -984,7 +789,7 @@ impl AllyApp {
     fn goto_page(&mut self, page: Page) {
         self.page = page;
         if page == Page::System {
-            self.refresh_services();
+            self.refresh_from_daemon();
         }
         let rows = self.rows();
         self.scroll_to_selected(&rows);
@@ -1173,9 +978,7 @@ impl AllyApp {
             RowId::BrightnessUp | RowId::BrightnessDown => {
                 if adjust == Adjust::Confirm {
                     let up = id == RowId::BrightnessUp;
-                    if let Err(e) = self.with_hw(|h| h.brightness_step(up)) {
-                        self.toast(format!("Brightness: {e}"));
-                    }
+                    self.hw_action(HwAction::Brightness { up }, None, "Brightness");
                 }
             }
 
@@ -1198,13 +1001,14 @@ impl AllyApp {
                     // Temporary: write 100% to the EC without changing the
                     // saved limit, so the saved limit re-applies on the
                     // next resume / power change / restart.
-                    match self.with_hw(|h| h.set_battery_limit(100)) {
-                        Ok(()) => self.toast(format!(
+                    self.hw_action(
+                        HwAction::ChargeFullOnce,
+                        Some(format!(
                             "Charging to 100% this once (saved limit stays {}%)",
                             settings.battery_limit
                         )),
-                        Err(e) => self.toast(format!("Battery limit: {e}")),
-                    }
+                        "Battery limit",
+                    );
                 }
             }
 
@@ -1333,41 +1137,38 @@ impl AllyApp {
             RowId::StopServices | RowId::RestoreServices => {
                 if adjust == Adjust::Confirm {
                     let stopped = id == RowId::StopServices;
-                    match self.with_hw(|h| h.set_asus_services_stopped(stopped)) {
-                        Ok(()) => self.toast(if stopped {
-                            "ASUS services stopped — ally-ally owns the OEM buttons"
-                        } else {
-                            "ASUS services restored"
-                        }),
-                        Err(e) => self.toast(format!("ASUS services: {e}")),
-                    }
-                    self.refresh_services();
+                    self.hw_action(
+                        HwAction::SetAsusServicesStopped { stopped },
+                        Some(
+                            if stopped {
+                                "ASUS services stopped — ally-ally owns the OEM buttons"
+                            } else {
+                                "ASUS services restored"
+                            }
+                            .into(),
+                        ),
+                        "ASUS services",
+                    );
                 }
             }
             RowId::Autostart => {
+                // Registers the daemon exe (daemon handles the op, so
+                // current_exe there is the daemon).
                 let next = !settings.autostart;
-                let background = settings.start_in_background;
                 self.commit(|s| s.autostart = next, Apply::None);
-                if let Err(e) = self.with_hw(|h| h.set_autostart(next, background)) {
-                    self.toast(format!("Start with Windows: {e}"));
-                }
-            }
-            RowId::StartInBackground => {
-                let next = !settings.start_in_background;
-                self.commit(|s| s.start_in_background = next, Apply::None);
-                if settings.autostart {
-                    if let Err(e) = self.with_hw(|h| h.set_autostart(true, next)) {
-                        self.toast(format!("Start with Windows: {e}"));
-                    }
-                }
+                self.hw_action(
+                    HwAction::SetAutostart { on: next },
+                    None,
+                    "Start with Windows",
+                );
             }
             RowId::StopAsusOnStartup => {
                 let next = !settings.stop_asus_services;
                 self.commit(|s| s.stop_asus_services = next, Apply::None);
                 self.toast(if next {
-                    "ASUS services will be stopped on next launch"
+                    "ASUS services will be stopped on next daemon start"
                 } else {
-                    "ASUS services will be left alone on launch"
+                    "ASUS services will be left alone on daemon start"
                 });
             }
             RowId::Vram => {
@@ -1384,31 +1185,31 @@ impl AllyApp {
                 ];
                 let next = cycle(&OPTIONS, settings.apu_vram_gb, dir);
                 self.commit(|s| s.apu_vram_gb = next, Apply::None);
-                if let Err(e) = self.with_hw(|h| h.set_apu_vram(next)) {
-                    self.toast(format!("APU VRAM: {e}"));
-                } else {
-                    self.toast("APU VRAM set — takes effect after a reboot");
-                }
+                self.hw_action(
+                    HwAction::SetApuVram { gb: next },
+                    Some("APU VRAM set — takes effect after a reboot".into()),
+                    "APU VRAM",
+                );
             }
             RowId::BootSound => {
                 let next = !settings.boot_sound;
                 self.commit(|s| s.boot_sound = next, Apply::None);
-                if let Err(e) = self.with_hw(|h| h.set_boot_sound(next)) {
-                    self.toast(format!("Boot sound: {e}"));
-                }
+                self.hw_action(HwAction::SetBootSound { on: next }, None, "Boot sound");
             }
             RowId::StatusLed => {
                 let next = !settings.status_led;
                 self.commit(|s| s.status_led = next, Apply::None);
-                if let Err(e) = self.with_hw(|h| h.set_status_led(next)) {
-                    self.toast(format!("Status LED: {e}"));
-                }
+                self.hw_action(HwAction::SetStatusLed { on: next }, None, "Status LED");
             }
             RowId::Quit => {
                 if adjust == Adjust::Confirm {
-                    crate::log!("quit requested from System page");
-                    self.quitting
-                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                    crate::log!("quit daemon + UI requested from System page");
+                    // Synchronous (bounded by client timeout): exiting
+                    // first could kill the request in flight. A dead
+                    // daemon just means there's nothing to quit.
+                    if let Err(e) = client::quit_daemon() {
+                        crate::log!("quit_daemon failed (daemon already gone?): {e:#}");
+                    }
                     cx.quit();
                 }
             }
@@ -1574,19 +1375,16 @@ impl AllyApp {
         self.updates = UpdatesState::Checking;
         let model_code = self.system.model.asus_model_code().to_string();
         let bios_version = self.system.bios_version.clone();
-        let hw = self.hw.clone();
         let (tx, rx) = flume::bounded::<Result<Vec<AssessedUpdate>, String>>(1);
 
-        // Blocking HTTP + driver inventory on a plain thread; the result
-        // comes back over the channel into a GPUI task.
+        // Blocking HTTP on a plain thread; installed-driver inventory
+        // comes from the daemon. Result returns over the channel into a
+        // GPUI task.
         std::thread::spawn(move || {
             let result = (|| -> Result<Vec<AssessedUpdate>, String> {
                 let catalogue =
                     updates::fetch_updates(&model_code).map_err(|e| format!("{e:#}"))?;
-                let (installed, mcu) = match hw.lock() {
-                    Ok(mut h) => (h.installed_drivers().unwrap_or_default(), h.mcu_version()),
-                    Err(_) => (Vec::new(), None),
-                };
+                let (installed, mcu) = client::get_drivers().unwrap_or_default();
                 let mut assessed =
                     updates::assess(catalogue, &bios_version, mcu.as_deref(), &installed);
                 assessed.sort_by(|a, b| {
@@ -2301,12 +2099,6 @@ fn system_rows(app: &AllyApp, settings: &Settings) -> Vec<Row> {
         .section("Startup")
         .hint("In Xbox Full Screen Experience, also set ally-ally to 'Start at log in' in Windows Settings > Apps > Startup, or Windows defers it until you visit the desktop."),
         Row::new(
-            RowId::StartInBackground,
-            "Start in background",
-            Control::Toggle(settings.start_in_background),
-        )
-        .hint("Launch hidden. Bind an OEM button to 'Open ally-ally' on the Buttons page if you want a button that brings the UI back."),
-        Row::new(
             RowId::StopAsusOnStartup,
             "Stop ASUS services on startup",
             Control::Toggle(settings.stop_asus_services),
@@ -2334,7 +2126,7 @@ fn system_rows(app: &AllyApp, settings: &Settings) -> Vec<Row> {
         Row::new(
             RowId::ConfigPath,
             "Config file",
-            Control::Info(config::config_path().display().to_string()),
+            Control::Info(app.config_path.clone()),
         )
         .section("About")
         .hint("Hand-editable JSON; custom OEM commands and extra key bindings live there for now."),
@@ -2348,8 +2140,12 @@ fn system_rows(app: &AllyApp, settings: &Settings) -> Vec<Row> {
             "Planned",
             Control::Info("Game Bar quick-settings widget · Overlay · AutoTDP · gyro".into()),
         ),
-        Row::new(RowId::Quit, "Quit ally-ally", Control::Action("Quit".into()))
-            .hint("B only hides the UI; quitting also stops the OEM-button daemon."),
+        Row::new(
+            RowId::Quit,
+            "Quit ally-ally + daemon",
+            Control::Action("Quit".into()),
+        )
+        .hint("B closes only this UI; the daemon keeps OEM buttons and quick settings working. This stops both."),
     ]
 }
 
@@ -3106,7 +2902,7 @@ impl Render for AllyApp {
                     .when(!layout.narrow(), |this| {
                         this.child(div().flex_shrink_0().child("← → adjust"))
                     })
-                    .child(div().flex_shrink_0().child("B hide"))
+                    .child(div().flex_shrink_0().child("B close"))
                     .when(layout.width >= 900., |this| {
                         this.child(div().flex_shrink_0().child("LB / RB page"))
                     })
@@ -3124,8 +2920,7 @@ impl Render for AllyApp {
 // Entry point
 // ---------------------------------------------------------------------------
 
-pub fn run(state: AppState) {
-    let start_hidden = state.start_hidden;
+pub fn run(state: UiState) {
     gpui_platform::application().run(move |cx| {
         cx.set_quit_mode(QuitMode::Explicit);
         let bounds = cx
@@ -3135,16 +2930,19 @@ pub fn run(state: AppState) {
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Fullscreen(bounds)),
-                titlebar: None,
-                focus: !start_hidden,
-                show: !start_hidden,
+                // Title doubles as the single-instance focus target.
+                titlebar: Some(gpui::TitlebarOptions {
+                    title: Some("ally-ally".into()),
+                    appears_transparent: true,
+                    traffic_light_position: None,
+                }),
+                focus: true,
+                show: true,
                 ..Default::default()
             },
             move |window, cx| cx.new(|cx| AllyApp::new(state, window, cx)),
         )
         .detach_and_log_err(cx);
-        if !start_hidden {
-            cx.activate(true);
-        }
+        cx.activate(true);
     });
 }
