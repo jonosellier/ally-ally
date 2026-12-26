@@ -7,3 +7,4 @@ gamebar-widget/AppPackages/
 gamebar-widget/bin/
 gamebar-widget/obj/
 gamebar-widget-artifact/
+/installer/target
