@@ -21,11 +21,13 @@ jobs:
         run: cargo test
       - name: Build release
         run: cargo build --release
-      - name: Upload ally-ally.exe
+      - name: Upload ally-ally.exe + ally-ally-daemon.exe
         uses: actions/upload-artifact@v4
         with:
           name: ally-ally-windows-x64
-          path: target/release/ally-ally.exe
+          path: |
+            target/release/ally-ally.exe
+            target/release/ally-ally-daemon.exe
 
   linux:
     name: Linux check + test (mock backend)
@@ -44,6 +46,31 @@ jobs:
         uses: Swatinem/rust-cache@v2
       - name: Test
         run: cargo test
+  installer:
+    name: Installer build + test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust (stable, MSVC)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: installer
+      - name: Test
+        working-directory: installer
+        run: cargo test
+      - name: Build release
+        working-directory: installer
+        run: cargo build --release
+      - name: Upload ally-ally-installer.exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: ally-ally-installer-windows-x64
+          path: installer/target/release/ally-ally-installer.exe
+
   gamebar-widget:
     name: Game Bar widget (UWP sideload package)
     runs-on: windows-latest
