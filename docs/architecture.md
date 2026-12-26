@@ -5,40 +5,96 @@ A G-Helper-style control app for exactly two machines — the ASUS ROG Ally
 controller-first UI instead of a tray popup. Rust + [GPUI](https://gpui.rs)
 0.3.0 (pinned exactly; GPUI types are source-specific).
 
-## One process, two jobs
+## Two executables: daemon + UI client
+
+ally-ally ships as two executables from one crate (a shared library
+plus two binaries; `cargo build --release` builds all three). They are
+versioned, zipped and updated together — never mix versions.
 
 ```
-ally-ally.exe
-├── background daemon (always resident once started)
-│   ├── OEM button listener (HID input reports: Command Center,
-│   │   Armoury Crate, back paddles) → user-bound actions (unbound by
-│   │   default; the buttons keep their ASUS/Game Bar behaviour until
-│   │   the user customises them)
-│   ├── re-apply TDP / fan curves / controller config / battery limit
-│   │   after sleep, AC plug/unplug, and at startup
-│   ├── controller Auto mode (gamepad in fullscreen apps, desktop otherwise)
-│   └── local IPC server for the Game Bar quick-settings widget
-├── Xbox Game Bar widget (companion package, gamebar-widget/)
-│   └── quick settings in Game Bar: performance mode/TDP, refresh rate,
-│       controller mode, battery limit — C# classic UWP XAML (the only
-│       thing Game Bar hosts), talking to the daemon over a named pipe
-│       (\\.\pipe\LOCAL\ally-ally, newline JSON; see src/ipc.rs).
-│       Self-signed MSIX, sideloaded; installer can claim the FSE
-│       OEM-widget registry slot (backing up ASUS's value).
-└── fullscreen GPUI settings UI
-    ├── opened on launch (library/desktop), not from a hardware button
-    ├── B hides it (minimise); it never exits except via System → Quit
-    └── D-pad/stick + A/B/LB/RB navigation, keyboard + mouse fallback
+ally-ally-daemon.exe   resident background daemon, no window
+├── OEM button listener (HID input reports: Command Center,
+│   Armoury Crate, back paddles) → user-bound actions (unbound by
+│   default; the buttons keep their ASUS/Game Bar behaviour until
+│   the user customises them)
+├── re-apply TDP / fan curves / controller config / battery limit
+│   after sleep, AC plug/unplug, and at startup
+├── controller Auto mode (gamepad in fullscreen apps, desktop otherwise)
+├── sensor polling (temps, fans, battery) for UI + widget state
+└── local IPC server (named pipe \\.\pipe\LOCAL\ally-ally,
+    newline JSON; see src/ipc.rs) serving both clients below
+
+ally-ally.exe          fullscreen GPUI settings UI (client)
+├── opened on launch (Start Menu / library / installer), not from a
+│   hardware button; ensures the daemon is running, spawning
+│   ally-ally-daemon.exe from its own folder if it isn't
+├── polls the daemon for state and sends setting changes through it;
+│   owns no hardware, OEM buttons or re-apply loops itself
+├── B or closing the window exits the UI only — the daemon, bindings
+│   and widget keep working
+├── System → Quit stops the daemon and the UI (the only full quit)
+└── D-pad/stick + A/B/LB/RB navigation, keyboard + mouse fallback
+
+Xbox Game Bar widget   companion package, gamebar-widget/
+└── quick settings in Game Bar: performance mode/TDP, refresh rate,
+    controller mode, battery limit — C# classic UWP XAML (the only
+    thing Game Bar hosts), talking to the daemon over the same named
+    pipe, with the protocol unchanged by the split. Self-signed MSIX,
+    sideloaded; installer can claim the FSE OEM-widget registry slot
+    (backing up ASUS's value).
 ```
 
-This shape is forced by the hardware: OEM-button bindings and TDP settings
-are volatile (firmware forgets them across sleep/reboot), so something has
-to stay resident to own the buttons and re-apply state. G-Helper solves it
-with a tray app; ally-ally solves it with a hidden fullscreen app.
+This shape is forced by the hardware: OEM-button bindings and TDP
+settings are volatile (firmware forgets them across sleep/reboot), so
+something has to stay resident to own the buttons and re-apply state.
+G-Helper solves it with a tray app. ally-ally originally solved it with
+a hidden fullscreen app; splitting the resident half into
+`ally-ally-daemon.exe` means the UI can exit completely (B / close)
+without taking bindings, re-apply or the widget down with it, and the
+daemon can autostart with no window ever opening.
+
+### Startup, autostart, quit
+
+- **Autostart registers the daemon**: the per-user Run key points at
+  `ally-ally-daemon.exe --background` (`--background` is accepted as a
+  no-op; the daemon has no window to hide). The Start Menu shortcut
+  points at the UI, which spawns the daemon on open if autostart is
+  off or the daemon was quit.
+- **FSE startup hint**: in Xbox Full Screen Experience, Windows may
+  defer Run-key startup apps until the desktop is visited. If the
+  daemon doesn't come up at sign-in under FSE, also set ally-ally to
+  "Start at log in" in Windows Settings > Apps > Startup. (The UI's
+  System page carries the same hint next to the autostart toggle.)
+- **Quit semantics**: B / window close = UI exits, daemon keeps
+  running. System → Quit = daemon stops, then the UI exits. There is
+  no tray icon and no hidden window to resurrect.
+- **Updating**: stop both processes before replacing either exe (a
+  running daemon locks its exe and would keep serving the old
+  version). The installer does this automatically for copies running
+  from the install dir; see `installer/README.md`.
+
+### Flags
+
+- UI (`ally-ally.exe`): `--mock` — simulated Ally X, full UI on any
+  machine (also the default off Windows); spawns the daemon with
+  `--mock` so both halves simulate the same device.
+- Daemon (`ally-ally-daemon.exe`): `--mock` (simulated Ally X),
+  `--check-updates` (print update assessment and exit),
+  `--background` (no-op, kept for the autostart entry).
+
+### Logs
+
+| Component | Log |
+|---|---|
+| UI | `%LOCALAPPDATA%\ally-ally\logs\ally-ally-YYYY-MM-DD.log` |
+| Daemon | `%LOCALAPPDATA%\ally-ally\logs\ally-ally-daemon-YYYY-MM-DD.log` |
+| Game Bar widget | `widget.log` in the widget package's LocalState folder |
+| Installer | `%LOCALAPPDATA%\ally-ally\logs\installer-YYYY-MM-DD.log` |
 
 ## Transports
 
-There is no single ASUS API. Four transports, mirrored in the code layout:
+There is no single ASUS API. Four transports, all owned by the daemon
+(the UI reaches hardware only through it), mirrored in the code layout:
 
 | Concern | Transport | Code |
 |---|---|---|
@@ -54,9 +110,10 @@ ally-ally mirrors G-Helper's service list.
 
 ## Code layout
 
+One crate: a shared library plus two thin binary entry points.
+
 ```
-src/
-├── main.rs       flags (--background/--mock/--check-updates), startup apply
+src/ (library)
 ├── model.rs      settings, profiles, bindings, OEM actions (serde config)
 ├── config.rs     %APPDATA%\ally-ally\config.json load/save
 ├── asus.rs       ACPI IDs, HID report builders, binding tables (pure, tested)
@@ -64,21 +121,36 @@ src/
 ├── input.rs      NavEvent, key-repeat tracker, Ally X report parser
 ├── actions.rs    OEM action execution (internal + OS)
 ├── app_state.rs  shared state, apply-all, auto controller resolution
+├── ipc.rs        named-pipe protocol: daemon server, UI/widget clients
+├── log.rs        per-component daily log files (see Logs above)
 ├── hw/
 │   ├── mod.rs    Hardware trait
 │   ├── mock.rs   simulated Ally X for dev (`--mock`, non-Windows)
 │   └── windows.rs ATKACPI + HID + Win32 + XInput poller + OS actions
-└── ui.rs         GPUI fullscreen UI + daemon loops
+└── ui.rs         GPUI fullscreen UI (client; polls the daemon)
+
+binaries
+├── ally-ally.exe         UI entry point: flags, ensure/spawn daemon,
+│                         run the GPUI client
+└── ally-ally-daemon.exe  daemon entry point: flags
+                          (--mock/--check-updates/--background),
+                          startup apply, OEM/IPC/sensor/re-apply loops
 ```
 
 Everything protocol-shaped is pure byte construction in `asus.rs` /
-`updates.rs` / `input.rs` with unit tests, so the risky-to-get-wrong parts
-are verifiable off-device. The Windows backend is the only place that
-touches OS APIs; the mock backend implements the same trait so the full UI
-runs on any dev machine.
+`updates.rs` / `input.rs` with unit tests, so the risky-to-get-wrong
+parts are verifiable off-device. The Windows backend is the only place
+that touches OS APIs; the mock backend implements the same trait so
+the full UI + daemon pair runs on any dev machine (`ally-ally.exe
+--mock` spawns `ally-ally-daemon.exe --mock`).
 
 ## Design choices worth knowing
 
+- **The daemon is the only hardware owner.** OEM listener, IPC server,
+  sensor polling and re-apply loops live in `ally-ally-daemon.exe`;
+  the UI is a polling client and the widget protocol is unchanged, so
+  closing the UI (B / window close) cannot drop bindings or widget
+  state. Only System → Quit stops the daemon.
 - **Bindings are written to controller firmware**, exactly like G-Helper /
   Armoury Crate. They persist in the MCU until reboot/reconnect, which is
   why the daemon re-applies them. The paddles-as-buttons (M1/M2) are
