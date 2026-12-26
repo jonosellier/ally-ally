@@ -16,7 +16,7 @@ use crate::updates::InstalledDriver;
 use anyhow::Result;
 use std::sync::{Arc, Mutex};
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ServiceState {
     pub name: String,
     pub installed: bool,
