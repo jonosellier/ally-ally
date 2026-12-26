@@ -22,7 +22,7 @@ pub struct AsusUpdate {
     pub hardware_ids: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct InstalledDriver {
     pub name: String,
     pub version: String,
