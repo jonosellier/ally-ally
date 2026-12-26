@@ -465,8 +465,9 @@ impl InstallerApp {
                         layout,
                         OptionRow::Autostart,
                         "Start ally-ally with Windows",
-                        "Runs in the background at sign-in so OEM-button bindings and the \
-                         Game Bar widget work without opening the app first.",
+                        "Starts the background daemon (ally-ally-daemon.exe) at sign-in so \
+                         OEM-button bindings and the Game Bar widget work without opening \
+                         the app first. No window opens.",
                         Some(self.state.start_with_windows),
                         cx,
                     ))
@@ -637,9 +638,11 @@ impl InstallerApp {
                             .whitespace_normal()
                             .text_size(layout.s(18.))
                             .child(
-                                "Press A to open ally-ally. It runs in the background so your \
-                                 OEM-button bindings keep working; B hides it, and quitting \
-                                 lives on its System page.",
+                                "Press A to open ally-ally. The app starts its background \
+                                 daemon, which keeps your OEM-button bindings and the Game \
+                                 Bar widget working. B (or closing the window) exits the \
+                                 app only — the daemon keeps running; to stop both, use \
+                                 Quit on the System page.",
                             ),
                     )
                     .when_some(widget_note, |this, note| {
@@ -668,8 +671,9 @@ impl InstallerApp {
                 layout,
                 "Uninstall ally-ally?",
                 format!(
-                    "This removes the app from {}, its Start Menu shortcut, startup entry, \
-                     and the Game Bar widget package.",
+                    "This removes the app and its background daemon from {}, its Start \
+                     Menu shortcut, startup entry, and the Game Bar widget package. \
+                     Both are stopped first if running.",
                     release::install_dir().display()
                 ),
             ))
@@ -699,11 +703,15 @@ impl InstallerApp {
             .flex_col()
             .flex_1()
             .min_h(px(0.))
-            .child(self.header(
-                layout,
-                "ally-ally uninstalled",
-                "The app, shortcut, startup entry, and Game Bar widget package are removed.".into(),
-            ))
+            .child(
+                self.header(
+                    layout,
+                    "ally-ally uninstalled",
+                    "The app, its background daemon, shortcut, startup entry, and Game Bar \
+                 widget package are removed."
+                        .into(),
+                ),
+            )
             .child(
                 self.card(layout).child(
                     div()
