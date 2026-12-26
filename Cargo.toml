@@ -57,3 +57,11 @@ windows = { version = "0.62", features = [
 # The Ally is the target; keep the binary lean but don't pay LTO build times
 # in CI for a settings app.
 opt-level = 2
+
+[[bin]]
+name = "ally-ally"
+path = "src/bin/ally-ally.rs"
+
+[[bin]]
+name = "ally-ally-daemon"
+path = "src/bin/ally-ally-daemon.rs"
