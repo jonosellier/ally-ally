@@ -4,14 +4,16 @@ The ally-ally quick-settings entry in Xbox Game Bar: performance mode,
 TDP, refresh rate, controller mode and battery charge limit, without
 leaving the game. It is a companion package to the main app — the widget
 is only a view; all state and hardware control live in the ally-ally
-daemon.
+daemon (`ally-ally-daemon.exe`, the resident background half of
+ally-ally; the fullscreen UI is the separate `ally-ally.exe` client).
+The widget protocol below is unchanged by that split.
 
 ```
 Xbox Game Bar ──hosts──> AllyAllyWidget (classic UWP XAML, this package)
                               │  named pipe \\.\pipe\LOCAL\ally-ally
                               │  newline-delimited JSON, 1 request/connection
                               ▼
-                         ally-ally daemon (unpackaged Rust process)
+                         ally-ally-daemon.exe (resident, no window)
 ```
 
 ## Why a separate UWP package?
@@ -83,8 +85,10 @@ the widget never has to guess what took effect:
 ```
 
 If the pipe connect fails, the widget shows "Daemon not running — start
-ally-ally" with a Retry button. State refreshes on open, on visibility
-change, and every 5 s while visible. The TDP slider debounces 300 ms.
+ally-ally" with a Retry button (opening the ally-ally UI spawns the
+daemon; autostart registers the daemon directly). Widget diagnostics
+go to `widget.log` in the widget package's LocalState folder. State
+refreshes on open, on visibility change, and every 5 s while visible. The TDP slider debounces 300 ms.
 
 ## Build
 
@@ -147,9 +151,10 @@ and verifies the package registered.
 
 Then: Win+G → Widgets menu → enable **ally-ally**. With
 `FavoriteAfterInstall`/`ActivateAfterInstall` set it should already be
-in the home bar after first install. Make sure the ally-ally daemon is
-running (autostart recommended), or the widget will show the
-daemon-not-running state.
+in the home bar after first install. Make sure the ally-ally daemon
+(`ally-ally-daemon.exe`) is running — autostart registers the daemon,
+or just open the ally-ally UI once and it spawns the daemon — or the
+widget will show the daemon-not-running state.
 
 Uninstall with `.\Uninstall.ps1` (restores the OEM slot first if
 ally-ally claimed it; `-RemoveCertificate` also removes the trusted
@@ -194,7 +199,8 @@ and update `Install.ps1` accordingly.
 
 1. Install the package; confirm `Get-AppxPackage AllyAlly.GameBarWidget`
    returns it.
-2. Start the ally-ally daemon. Win+G → Widgets → ally-ally appears in
+2. Start the ally-ally daemon (`ally-ally-daemon.exe`, or open the
+   ally-ally UI, which spawns it). Win+G → Widgets → ally-ally appears in
    the home bar (favorite + compact-mode priority placement).
 3. Open it with the controller: initial focus is on Performance mode,
    D-pad moves between controls, A selects, LB/RB switch widgets
@@ -203,8 +209,10 @@ and update `Install.ps1` accordingly.
    limit; each change round-trips through the daemon and the widget
    re-renders from the returned state (header shows model, battery,
    CPU temp).
-5. Stop the daemon, reopen the widget: "Daemon not running" + Retry.
-   Start the daemon, Retry recovers.
+5. Stop the daemon (UI System page → Quit stops daemon + UI; B alone
+   exits only the UI and must not affect the widget), reopen the
+   widget: "Daemon not running" + Retry. Start the daemon (or open
+   the UI), Retry recovers.
 6. Pin the widget, dismiss Game Bar: it stays visible; state keeps
    refreshing while visible.
 7. `-ClaimOemWidget`, reboot, check the OEM entry opens ally-ally;
