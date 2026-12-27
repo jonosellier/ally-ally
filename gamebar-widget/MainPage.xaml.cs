@@ -95,20 +95,29 @@ namespace AllyAllyWidget
 
         private void Widget_RequestedThemeChanged(XboxGameBarWidget sender, object args)
         {
-            RequestedTheme = sender.RequestedTheme;
+            // Game Bar raises these on its own thread; touching the
+            // widget object or UI from there throws 0x8001010E.
+            var theme = sender.RequestedTheme;
+            _ = Dispatcher.RunAsync(Windows.UI.Core.CoreDispatcherPriority.Normal,
+                () => { RequestedTheme = theme; });
         }
 
-        private async void Widget_VisibleChanged(XboxGameBarWidget sender, object args)
+        private void Widget_VisibleChanged(XboxGameBarWidget sender, object args)
         {
-            if (sender.Visible)
-            {
-                await RefreshAsync();
-                refreshTimer.Start();
-            }
-            else
-            {
-                refreshTimer.Stop();
-            }
+            bool visible = sender.Visible;
+            _ = Dispatcher.RunAsync(Windows.UI.Core.CoreDispatcherPriority.Normal,
+                async () =>
+                {
+                    if (visible)
+                    {
+                        await RefreshAsync();
+                        refreshTimer.Start();
+                    }
+                    else
+                    {
+                        refreshTimer.Stop();
+                    }
+                });
         }
 
         private async void RefreshTimer_Tick(object sender, object e)

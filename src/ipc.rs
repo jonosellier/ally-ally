@@ -530,8 +530,11 @@ mod windows_pipe {
     use super::*;
     use std::os::windows::ffi::OsStrExt;
     use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
-    use windows::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
-    use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+    use windows::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+    };
+    use windows::Win32::Security::Isolation::DeriveAppContainerSidFromAppContainerName;
+    use windows::Win32::Security::{FreeSid, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
     use windows::Win32::Storage::FileSystem::{
         FlushFileBuffers, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
     };
@@ -599,12 +602,52 @@ mod windows_pipe {
             .expect("spawning IPC thread");
     }
 
+    /// Package family name of the Game Bar widget (publisher CN=ally-ally).
+    /// Microsoft's Game Bar IPC guide: grant Everyone AND the widget's
+    /// package SID specifically — ALL APPLICATION PACKAGES alone leaves
+    /// the pipe invisible to the AppContainer (connect timeout).
+    const WIDGET_PACKAGE_FAMILY: &str = "AllyAlly.GameBarWidget_q9cs2fr7hb2rp";
+
+    fn widget_package_sid_string() -> Option<String> {
+        let name = wide(WIDGET_PACKAGE_FAMILY);
+        // SAFETY: name is NUL-terminated; the returned SID is freed with
+        // FreeSid below.
+        let sid = unsafe {
+            DeriveAppContainerSidFromAppContainerName(PCWSTR(name.as_ptr())).ok()?
+        };
+        let mut text = windows::core::PWSTR::null();
+        // SAFETY: sid is valid; text receives a LocalAlloc'd string.
+        let converted = unsafe { ConvertSidToStringSidW(sid, &mut text) };
+        let result = if converted.is_ok() && !text.is_null() {
+            // SAFETY: text is a valid NUL-terminated wide string.
+            Some(unsafe { text.to_string() }.unwrap_or_default())
+        } else {
+            None
+        };
+        // SAFETY: freeing allocations from the two calls above.
+        unsafe {
+            if !text.is_null() {
+                let _ = windows::Win32::Foundation::LocalFree(Some(
+                    windows::Win32::Foundation::HLOCAL(text.0 as *mut core::ffi::c_void),
+                ));
+            }
+            let _ = FreeSid(sid);
+        }
+        result.filter(|s| !s.is_empty())
+    }
+
     fn create_pipe_instance() -> anyhow::Result<HANDLE> {
-        // DACL: Everyone + ALL APPLICATION PACKAGES (the sandboxed widget)
-        // may read/write. This is a local-only pipe; the protocol only
+        // DACL: Everyone + ALL APPLICATION PACKAGES + the widget's
+        // package SID may read/write. Local-only pipe; the protocol only
         // exposes ally-ally's own settings, which any local user could
         // change via the config file anyway.
-        let sddl = wide("D:(A;;GRGW;;;WD)(A;;GRGW;;;AC)");
+        let mut sddl_text = String::from("D:(A;;GRGW;;;WD)(A;;GRGW;;;AC)");
+        if let Some(sid) = widget_package_sid_string() {
+            sddl_text.push_str(&format!("(A;;GRGW;;;{sid})"));
+        } else {
+            crate::log!("could not derive widget package SID; widget may not reach pipe");
+        }
+        let sddl = wide(&sddl_text);
         let mut descriptor = PSECURITY_DESCRIPTOR::default();
         // SAFETY: sddl is a valid NUL-terminated wide string; descriptor
         // receives a LocalAlloc'd security descriptor we free below.
