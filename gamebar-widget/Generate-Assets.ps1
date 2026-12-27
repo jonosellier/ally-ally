@@ -7,8 +7,9 @@
   Generated rather than committed. Run before building the widget
   locally; CI runs it automatically.
     icon.png            colour logo (tiles, splash, Game Bar icon)
-    icon-mono-light.png white silhouette (altform-unplated, dark UI)
-    icon-mono-dark.png  black silhouette (altform-lightunplated)
+    icon-no-bg.png      glyph on transparency; mono silhouettes are
+                        derived from its alpha (white = altform-unplated
+                        for dark UI, black = altform-lightunplated)
 #>
 [CmdletBinding()]
 param()
@@ -24,8 +25,21 @@ New-Item -ItemType Directory -Path $assetsDir -Force | Out-Null
 New-Item -ItemType Directory -Path $gameBarDir -Force | Out-Null
 
 $icon = [System.Drawing.Image]::FromFile((Join-Path $brandDir 'icon.png'))
-$monoLight = [System.Drawing.Image]::FromFile((Join-Path $brandDir 'icon-mono-light.png'))
-$monoDark = [System.Drawing.Image]::FromFile((Join-Path $brandDir 'icon-mono-dark.png'))
+$noBg = [System.Drawing.Bitmap]::FromFile((Join-Path $brandDir 'icon-no-bg.png'))
+
+# Monochrome silhouettes from the no-background glyph's alpha.
+function New-Mono($color) {
+    $bmp = New-Object System.Drawing.Bitmap($noBg.Width, $noBg.Height)
+    for ($y = 0; $y -lt $noBg.Height; $y++) {
+        for ($x = 0; $x -lt $noBg.Width; $x++) {
+            $a = $noBg.GetPixel($x, $y).A
+            $bmp.SetPixel($x, $y, [System.Drawing.Color]::FromArgb($a, $color))
+        }
+    }
+    return $bmp
+}
+$monoLight = New-Mono ([System.Drawing.Color]::White)
+$monoDark = New-Mono ([System.Drawing.Color]::Black)
 
 function Save-Resized($source, $w, $h, $out, $background) {
     $bmp = New-Object System.Drawing.Bitmap($w, $h)
@@ -68,4 +82,4 @@ foreach ($entry in $images.GetEnumerator()) {
     Save-Resized $src $w $h (Join-Path $root $entry.Key) $bg
 }
 
-$icon.Dispose(); $monoLight.Dispose(); $monoDark.Dispose()
+$icon.Dispose(); $noBg.Dispose(); $monoLight.Dispose(); $monoDark.Dispose()
