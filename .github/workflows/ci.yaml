@@ -251,7 +251,7 @@ jobs:
           Compress-Archive -Path widget\* `
             -DestinationPath ally-ally-gamebar-widget.zip
           Copy-Item installer-artifact\ally-ally-installer.exe .
-          Get-FileHash ally-ally-win-x64.zip, ally-ally-gamebar-widget.zip -Algorithm SHA256 |
+          Get-FileHash ally-ally-win-x64.zip, ally-ally-gamebar-widget.zip, ally-ally-installer.exe -Algorithm SHA256 |
             ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path $_.Path -Leaf)" } |
             Set-Content SHA256SUMS.txt -Encoding ascii
           Get-Content SHA256SUMS.txt
