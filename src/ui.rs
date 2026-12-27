@@ -17,7 +17,7 @@ use crate::input::{NavButton, NavEvent};
 use crate::ipc::{ApplyKind as Apply, FullState, HwAction};
 use crate::model::{
     Binding, ControlId, ControllerMode, DisplayInfo, FanPreset, OemAction, OemButton, PerfMode,
-    RefreshMode, Resolution, RgbMode, Sensors, Settings, SystemInfo, WindowsPowerMode,
+    RefreshMode, Resolution, Sensors, Settings, SystemInfo, WindowsPowerMode,
 };
 use crate::updates::{self, AssessedUpdate, UpdateStatus};
 use gpui::{
@@ -31,19 +31,248 @@ use std::time::{Duration, Instant};
 // Theme
 // ---------------------------------------------------------------------------
 
-const BG: u32 = 0x0B0E14;
-const PANEL: u32 = 0x121722;
-const CARD: u32 = 0x171D2B;
-const CARD_SELECTED: u32 = 0x232D45;
-const BORDER: u32 = 0x2A3348;
-const TEXT: u32 = 0xE8ECF4;
-const MUTED: u32 = 0x93A0B8;
-const FAINT: u32 = 0x5E6B84;
-const ACCENT: u32 = 0xE6002E; // ROG red
-const ACCENT_SOFT: u32 = 0x3A1220;
-const GOOD: u32 = 0x3FB96B;
-const WARN: u32 = 0xE0A83C;
-const BAD: u32 = 0xE5484D;
+/// Windows 11 Fluent tokens, resolved from the user's system theme
+/// (light/dark) and accent colour at startup. Registry sources:
+/// HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize
+/// AppsUseLightTheme, and HKCU\Software\Microsoft\Windows\DWM
+/// AccentColor (ABGR DWORD). Off Windows: dark + default blue accent.
+#[derive(Clone, Copy)]
+struct Theme {
+    light: bool,
+    bg: u32,
+    panel: u32,
+    card: u32,
+    card_selected: u32,
+    border: u32,
+    text: u32,
+    muted: u32,
+    faint: u32,
+    accent: u32,
+    accent_soft: u32,
+    good: u32,
+    warn: u32,
+    bad: u32,
+}
+
+fn blend(a: u32, b: u32, t: f32) -> u32 {
+    let mix = |shift: u32| {
+        let (x, y) = ((a >> shift) & 0xFF, (b >> shift) & 0xFF);
+        ((x as f32 + (y as f32 - x as f32) * t) as u32) << shift
+    };
+    mix(16) | mix(8) | mix(0)
+}
+
+impl Theme {
+    fn resolve() -> Theme {
+        let (light, accent) = system_theme();
+        // Fluent neutral ramps (Win11 Settings-like surfaces).
+        let (bg, panel, card, border, text, muted, faint) = if light {
+            (
+                0xF3F3F3, 0xF9F9F9, 0xFFFFFF, 0xE5E5E5, 0x1B1B1B, 0x5D5D5D, 0x8A8A8A,
+            )
+        } else {
+            (
+                0x202020, 0x2C2C2C, 0x2B2B2B, 0x3D3D3D, 0xFFFFFF, 0xC7C7C7, 0x9A9A9A,
+            )
+        };
+        Theme {
+            light,
+            bg,
+            panel,
+            card,
+            card_selected: blend(card, accent, if light { 0.14 } else { 0.28 }),
+            border,
+            text,
+            muted,
+            faint,
+            accent,
+            accent_soft: blend(bg, accent, if light { 0.16 } else { 0.32 }),
+            good: if light { 0x0F7B0F } else { 0x6CCB5F },
+            warn: if light { 0x9D5D00 } else { 0xFCE100 },
+            bad: if light { 0xC42B1C } else { 0xFF99A4 },
+        }
+    }
+}
+
+fn theme() -> &'static Theme {
+    static THEME: std::sync::OnceLock<Theme> = std::sync::OnceLock::new();
+    THEME.get_or_init(Theme::resolve)
+}
+
+#[cfg(windows)]
+fn system_theme() -> (bool, u32) {
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+    use windows::core::PCWSTR;
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(Some(0)).collect()
+    }
+    fn dword(path: &str, value: &str) -> Option<u32> {
+        let (path_w, value_w) = (wide(path), wide(value));
+        let mut data = 0u32;
+        let mut size = 4u32;
+        // SAFETY: buffers sized as declared; NUL-terminated wide strings.
+        let result = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                PCWSTR(path_w.as_ptr()),
+                PCWSTR(value_w.as_ptr()),
+                RRF_RT_REG_DWORD,
+                None,
+                Some(&mut data as *mut u32 as *mut core::ffi::c_void),
+                Some(&mut size),
+            )
+        };
+        result.is_ok().then_some(data)
+    }
+    let light = dword(
+        r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+        "AppsUseLightTheme",
+    )
+    .map(|v| v != 0)
+    .unwrap_or(false);
+    // AccentColor is stored ABGR; convert to RGB. Default Win11 blue.
+    let accent = dword(r"Software\Microsoft\Windows\DWM", "AccentColor")
+        .map(|abgr| {
+            let (r, g, b) = (abgr & 0xFF, (abgr >> 8) & 0xFF, (abgr >> 16) & 0xFF);
+            (r << 16) | (g << 8) | b
+        })
+        .filter(|a| *a != 0)
+        .unwrap_or(0x0067C0);
+    (light, accent)
+}
+
+#[cfg(not(windows))]
+fn system_theme() -> (bool, u32) {
+    (false, 0x0067C0)
+}
+
+// ---------------------------------------------------------------------------
+// Button glyphs (assets/buttons; Zacksly CC BY 3.0 — see ATTRIBUTION.md)
+// ABXY are colored and used as-is; the rest are monochrome white and are
+// recolored from their alpha channel to the theme text colour, so they
+// work on light and dark themes.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Glyph {
+    A,
+    B,
+    X,
+    Y,
+    Back,
+    Start,
+    Lb,
+    Rb,
+    Lt,
+    Rt,
+    Ls,
+    Rs,
+    DpadU,
+    DpadD,
+    DpadL,
+    DpadR,
+    CommandCenter,
+    ArmoryCrate,
+}
+
+impl Glyph {
+    fn bytes(self) -> &'static [u8] {
+        match self {
+            Glyph::A => include_bytes!("../assets/buttons/a.png"),
+            Glyph::B => include_bytes!("../assets/buttons/b.png"),
+            Glyph::X => include_bytes!("../assets/buttons/x.png"),
+            Glyph::Y => include_bytes!("../assets/buttons/y.png"),
+            Glyph::Back => include_bytes!("../assets/buttons/back.png"),
+            Glyph::Start => include_bytes!("../assets/buttons/start.png"),
+            Glyph::Lb => include_bytes!("../assets/buttons/lb.png"),
+            Glyph::Rb => include_bytes!("../assets/buttons/rb.png"),
+            Glyph::Lt => include_bytes!("../assets/buttons/lt.png"),
+            Glyph::Rt => include_bytes!("../assets/buttons/rt.png"),
+            Glyph::Ls => include_bytes!("../assets/buttons/ls.png"),
+            Glyph::Rs => include_bytes!("../assets/buttons/rs.png"),
+            Glyph::DpadU => include_bytes!("../assets/buttons/dpad-u.png"),
+            Glyph::DpadD => include_bytes!("../assets/buttons/dpad-d.png"),
+            Glyph::DpadL => include_bytes!("../assets/buttons/dpad-l.png"),
+            Glyph::DpadR => include_bytes!("../assets/buttons/dpad-r.png"),
+            Glyph::CommandCenter => include_bytes!("../assets/buttons/command-center.png"),
+            Glyph::ArmoryCrate => include_bytes!("../assets/buttons/armory-crate.png"),
+        }
+    }
+
+    fn monochrome(self) -> bool {
+        !matches!(self, Glyph::A | Glyph::B | Glyph::X | Glyph::Y)
+    }
+
+    fn image(self) -> std::sync::Arc<gpui::RenderImage> {
+        static CACHE: std::sync::OnceLock<
+            std::sync::Mutex<std::collections::HashMap<Glyph, std::sync::Arc<gpui::RenderImage>>>,
+        > = std::sync::OnceLock::new();
+        let cache = CACHE.get_or_init(Default::default);
+        if let Some(img) = cache.lock().unwrap().get(&self) {
+            return img.clone();
+        }
+        let decoded = image::load_from_memory(self.bytes())
+            .expect("embedded glyph PNG decodes")
+            .to_rgba8();
+        let (w, h) = decoded.dimensions();
+        let tint = theme().text;
+        let (tr, tg, tb) = ((tint >> 16) as u8, (tint >> 8) as u8, tint as u8);
+        let mut bgra = image::RgbaImage::new(w, h);
+        for (dst, src) in bgra.pixels_mut().zip(decoded.pixels()) {
+            let [r, g, b, a] = src.0;
+            // RenderImage wants BGRA; monochrome glyphs take the tint.
+            *dst = if self.monochrome() {
+                image::Rgba([tb, tg, tr, a])
+            } else {
+                image::Rgba([b, g, r, a])
+            };
+        }
+        let img = std::sync::Arc::new(gpui::RenderImage::new(vec![image::Frame::new(bgra)]));
+        cache.lock().unwrap().insert(self, img.clone());
+        img
+    }
+
+    fn element(self, size: f32) -> gpui::AnyElement {
+        gpui::img(self.image())
+            .size(px(size))
+            .flex_shrink_0()
+            .into_any_element()
+    }
+}
+
+fn hint(glyph: Glyph, label: &'static str, layout: Layout) -> gpui::AnyElement {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .flex_shrink_0()
+        .gap(layout.s(8.))
+        .child(glyph.element(layout.s(24.).as_f32()))
+        .child(label)
+        .into_any_element()
+}
+
+fn glyph_for_control(control: ControlId) -> Option<Glyph> {
+    Some(match control {
+        ControlId::A => Glyph::A,
+        ControlId::B => Glyph::B,
+        ControlId::X => Glyph::X,
+        ControlId::Y => Glyph::Y,
+        ControlId::DPadUp => Glyph::DpadU,
+        ControlId::DPadDown => Glyph::DpadD,
+        ControlId::DPadLeft => Glyph::DpadL,
+        ControlId::DPadRight => Glyph::DpadR,
+        ControlId::LB => Glyph::Lb,
+        ControlId::RB => Glyph::Rb,
+        ControlId::LT => Glyph::Lt,
+        ControlId::RT => Glyph::Rt,
+        ControlId::L3 => Glyph::Ls,
+        ControlId::R3 => Glyph::Rs,
+        ControlId::View => Glyph::Back,
+        ControlId::Menu => Glyph::Start,
+        ControlId::M1 | ControlId::M2 => return None,
+    })
+}
 
 // ---------------------------------------------------------------------------
 // Responsive layout
@@ -105,19 +334,17 @@ enum Page {
     Battery,
     Controller,
     Buttons,
-    Lighting,
     Updates,
     System,
 }
 
 impl Page {
-    const ALL: [Page; 8] = [
+    const ALL: [Page; 7] = [
         Page::Performance,
         Page::Display,
         Page::Battery,
         Page::Controller,
         Page::Buttons,
-        Page::Lighting,
         Page::Updates,
         Page::System,
     ];
@@ -129,7 +356,6 @@ impl Page {
             Page::Battery => "Battery",
             Page::Controller => "Controller",
             Page::Buttons => "Buttons",
-            Page::Lighting => "Lighting",
             Page::Updates => "Updates",
             Page::System => "System",
         }
@@ -188,12 +414,6 @@ enum RowId {
     OemHint,
     GotoSystem,
     PaddleBinding(ControlId), // M1/M2 primary, duplicated for convenience
-    // Lighting
-    RgbMode,
-    RgbBrightness,
-    RgbColour,
-    RgbColour2,
-    RgbSpeed,
     // Updates
     SelfUpdate,
     CheckUpdates,
@@ -214,6 +434,7 @@ enum RowId {
     ConfigPath,
     AboutVersion,
     AboutPlanned,
+    AboutCredits,
     Quit,
 }
 
@@ -231,7 +452,6 @@ enum Control {
     Action(String),
     Info(String),
     InfoColoured(String, u32),
-    Swatch([u8; 3], String),
 }
 
 #[derive(Debug, Clone)]
@@ -242,6 +462,7 @@ struct Row {
     label: String,
     hint: Option<String>,
     control: Control,
+    glyph: Option<Glyph>,
 }
 
 impl Row {
@@ -252,7 +473,13 @@ impl Row {
             label: label.into(),
             hint: None,
             control,
+            glyph: None,
         }
+    }
+
+    fn glyph(mut self, glyph: Option<Glyph>) -> Self {
+        self.glyph = glyph;
+        self
     }
 
     fn section(mut self, section: &'static str) -> Self {
@@ -290,13 +517,11 @@ fn slider(value: i32, min: i32, max: i32, text: String) -> Control {
 enum PickerTarget {
     Binding { control: ControlId, secondary: bool },
     Oem(OemButton),
-    Colour { second: bool },
 }
 
 #[derive(Debug, Clone)]
 struct PickerOption {
     label: String,
-    swatch: Option<[u8; 3]>,
 }
 
 struct Picker {
@@ -314,31 +539,6 @@ struct Picker {
 enum PickerValue {
     Binding(Binding),
     Oem(OemAction),
-    Colour([u8; 3]),
-}
-
-const COLOUR_PRESETS: &[(&str, [u8; 3])] = &[
-    ("ROG red", [255, 0, 64]),
-    ("Orange", [255, 96, 0]),
-    ("Gold", [255, 180, 0]),
-    ("Green", [0, 220, 80]),
-    ("Cyan", [0, 220, 220]),
-    ("Blue", [0, 64, 255]),
-    ("Purple", [140, 0, 255]),
-    ("Pink", [255, 64, 180]),
-    ("White", [255, 255, 255]),
-];
-
-fn colour_name(rgb_value: [u8; 3]) -> String {
-    for (name, value) in COLOUR_PRESETS {
-        if *value == rgb_value {
-            return (*name).to_string();
-        }
-    }
-    format!(
-        "#{:02X}{:02X}{:02X}",
-        rgb_value[0], rgb_value[1], rgb_value[2]
-    )
 }
 
 // ---------------------------------------------------------------------------
@@ -482,7 +682,7 @@ struct AllyApp {
     jobs: flume::Sender<Job>,
 
     page: Page,
-    selected: [usize; 8],
+    selected: [usize; 7],
     focus: FocusHandle,
     scroll: ScrollHandle,
     picker_scroll: ScrollHandle,
@@ -528,7 +728,7 @@ impl AllyApp {
             daemon_connected: false,
             jobs,
             page: Page::Performance,
-            selected: [0; 8],
+            selected: [0; 7],
             focus,
             scroll: ScrollHandle::new(),
             picker_scroll: ScrollHandle::new(),
@@ -1101,30 +1301,6 @@ impl AllyApp {
                 }
             }
 
-            // -- Lighting -------------------------------------------------------
-            RowId::RgbMode => {
-                let next = cycle(&RgbMode::ALL, settings.rgb.mode, dir);
-                self.commit(|s| s.rgb.mode = next, Apply::Rgb);
-            }
-            RowId::RgbBrightness => {
-                let next = stepped(settings.rgb.brightness as i32, dir, 1, 0, 3) as u8;
-                self.commit(|s| s.rgb.brightness = next, Apply::Rgb);
-            }
-            RowId::RgbColour => {
-                if adjust == Adjust::Confirm {
-                    self.open_colour_picker(false);
-                }
-            }
-            RowId::RgbColour2 => {
-                if adjust == Adjust::Confirm {
-                    self.open_colour_picker(true);
-                }
-            }
-            RowId::RgbSpeed => {
-                let next = stepped(settings.rgb.speed as i32, dir, 16, 0, 255) as u8;
-                self.commit(|s| s.rgb.speed = next, Apply::Rgb);
-            }
-
             // -- Updates --------------------------------------------------------
             RowId::SelfUpdate => {
                 if adjust == Adjust::Confirm {
@@ -1150,7 +1326,8 @@ impl AllyApp {
             | RowId::ServicesInfo
             | RowId::ConfigPath
             | RowId::AboutVersion
-            | RowId::AboutPlanned => {}
+            | RowId::AboutPlanned
+            | RowId::AboutCredits => {}
             RowId::StopServices | RowId::RestoreServices => {
                 if adjust == Adjust::Confirm {
                     let stopped = id == RowId::StopServices;
@@ -1256,10 +1433,7 @@ impl AllyApp {
             target: PickerTarget::Binding { control, secondary },
             options: options
                 .iter()
-                .map(|b| PickerOption {
-                    label: b.label(),
-                    swatch: None,
-                })
+                .map(|b| PickerOption { label: b.label() })
                 .collect(),
             values: options.into_iter().map(PickerValue::Binding).collect(),
             selected,
@@ -1281,46 +1455,9 @@ impl AllyApp {
             target: PickerTarget::Oem(button),
             options: options
                 .iter()
-                .map(|a| PickerOption {
-                    label: a.label(),
-                    swatch: None,
-                })
+                .map(|a| PickerOption { label: a.label() })
                 .collect(),
             values: options.into_iter().map(PickerValue::Oem).collect(),
-            selected,
-        });
-        self.picker_scroll.scroll_to_item(selected);
-    }
-
-    fn open_colour_picker(&mut self, second: bool) {
-        let settings = self.settings_snapshot();
-        let current = if second {
-            settings.rgb.color2
-        } else {
-            settings.rgb.color
-        };
-        let selected = COLOUR_PRESETS
-            .iter()
-            .position(|(_, value)| *value == current)
-            .unwrap_or(0);
-        self.picker = Some(Picker {
-            title: if second {
-                "Second colour".into()
-            } else {
-                "Colour".into()
-            },
-            target: PickerTarget::Colour { second },
-            options: COLOUR_PRESETS
-                .iter()
-                .map(|(name, value)| PickerOption {
-                    label: (*name).to_string(),
-                    swatch: Some(*value),
-                })
-                .collect(),
-            values: COLOUR_PRESETS
-                .iter()
-                .map(|(_, value)| PickerValue::Colour(*value))
-                .collect(),
             selected,
         });
         self.picker_scroll.scroll_to_item(selected);
@@ -1367,24 +1504,11 @@ impl AllyApp {
                     Apply::None,
                 );
             }
-            (PickerTarget::Colour { second }, PickerValue::Colour(colour)) => {
-                self.commit(
-                    |s| {
-                        if second {
-                            s.rgb.color2 = colour;
-                        } else {
-                            s.rgb.color = colour;
-                        }
-                    },
-                    Apply::Rgb,
-                );
-            }
             _ => {}
         }
     }
 
     // -- updates -------------------------------------------------------------
-
 
     fn start_self_update(&mut self, cx: &mut Context<Self>) {
         match &self.self_update {
@@ -1426,9 +1550,8 @@ impl AllyApp {
                 self.self_update = SelfUpdateState::Checking;
                 let (tx, rx) = flume::bounded::<Result<Option<String>, String>>(1);
                 std::thread::spawn(move || {
-                    let _ = tx.send(
-                        crate::self_update::check_latest().map_err(|e| format!("{e:#}")),
-                    );
+                    let _ =
+                        tx.send(crate::self_update::check_latest().map_err(|e| format!("{e:#}")));
                 });
                 let task = cx.spawn(async move |this, cx| {
                     let result = rx.recv_async().await;
@@ -1562,7 +1685,6 @@ fn build_rows(page: Page, app: &AllyApp, settings: &Settings) -> Vec<Row> {
         Page::Battery => battery_rows(app, settings),
         Page::Controller => controller_rows(app, settings),
         Page::Buttons => buttons_rows(app, settings),
-        Page::Lighting => lighting_rows(settings),
         Page::Updates => updates_rows(app),
         Page::System => system_rows(app, settings),
     }
@@ -1893,11 +2015,14 @@ fn controller_rows(app: &AllyApp, settings: &Settings) -> Vec<Row> {
     );
     for control in ControlId::ALL {
         let binding = settings.bindings.get(control, app.secondary_layer);
-        rows.push(Row::new(
-            RowId::Binding(control),
-            control.label(),
-            Control::Picker(binding.label()),
-        ));
+        rows.push(
+            Row::new(
+                RowId::Binding(control),
+                control.label(),
+                Control::Picker(binding.label()),
+            )
+            .glyph(glyph_for_control(control)),
+        );
     }
 
     for (i, control) in TURBO_CONTROLS.iter().enumerate() {
@@ -1933,7 +2058,12 @@ fn buttons_rows(_app: &AllyApp, settings: &Settings) -> Vec<Row> {
             RowId::Oem(*button),
             button.label(),
             Control::Picker(settings.oem_action(*button).label()),
-        );
+        )
+        .glyph(match button {
+            OemButton::CommandCenter => Some(Glyph::CommandCenter),
+            OemButton::ArmouryCrate => Some(Glyph::ArmoryCrate),
+            OemButton::Paddle => None,
+        });
         if i == 0 {
             row = row.section("OEM buttons");
         }
@@ -1972,48 +2102,6 @@ fn buttons_rows(_app: &AllyApp, settings: &Settings) -> Vec<Row> {
     rows
 }
 
-fn lighting_rows(settings: &Settings) -> Vec<Row> {
-    vec![
-        Row::new(
-            RowId::RgbMode,
-            "Stick ring lighting",
-            Control::Choice(settings.rgb.mode.label().into()),
-        )
-        .section("Lighting"),
-        Row::new(
-            RowId::RgbBrightness,
-            "Brightness",
-            slider(
-                settings.rgb.brightness as i32,
-                0,
-                3,
-                format!("{}", settings.rgb.brightness),
-            ),
-        ),
-        Row::new(
-            RowId::RgbColour,
-            "Colour",
-            Control::Swatch(settings.rgb.color, colour_name(settings.rgb.color)),
-        ),
-        Row::new(
-            RowId::RgbColour2,
-            "Second colour",
-            Control::Swatch(settings.rgb.color2, colour_name(settings.rgb.color2)),
-        )
-        .hint("Used by breathe / colour-cycle effects."),
-        Row::new(
-            RowId::RgbSpeed,
-            "Effect speed",
-            slider(
-                settings.rgb.speed as i32,
-                0,
-                255,
-                format!("{}", settings.rgb.speed),
-            ),
-        ),
-    ]
-}
-
 fn updates_rows(app: &AllyApp) -> Vec<Row> {
     let checking = matches!(app.updates, UpdatesState::Checking);
     let (self_label, self_action) = match &app.self_update {
@@ -2023,15 +2111,20 @@ fn updates_rows(app: &AllyApp) -> Vec<Row> {
         ),
         SelfUpdateState::Checking => ("Checking GitHub…".into(), "Checking…".into()),
         SelfUpdateState::UpToDate => (
-            format!("ally-ally v{} is the latest", crate::self_update::CURRENT_VERSION),
+            format!(
+                "ally-ally v{} is the latest",
+                crate::self_update::CURRENT_VERSION
+            ),
             "Check again".into(),
         ),
-        SelfUpdateState::Available(v) => {
-            (format!("ally-ally v{v} available"), format!("Update to v{v}"))
-        }
-        SelfUpdateState::Downloading(v) => {
-            (format!("Downloading installer v{v}…"), "Downloading…".into())
-        }
+        SelfUpdateState::Available(v) => (
+            format!("ally-ally v{v} available"),
+            format!("Update to v{v}"),
+        ),
+        SelfUpdateState::Downloading(v) => (
+            format!("Downloading installer v{v}…"),
+            "Downloading…".into(),
+        ),
         SelfUpdateState::Error(e) => (format!("Update failed: {e}"), "Retry".into()),
     };
     let mut rows = vec![
@@ -2072,7 +2165,7 @@ fn updates_rows(app: &AllyApp) -> Vec<Row> {
             rows.push(Row::new(
                 RowId::UpdatesSummary,
                 "Status",
-                Control::InfoColoured(format!("Check failed: {e}"), BAD),
+                Control::InfoColoured(format!("Check failed: {e}"), theme().bad),
             ));
         }
         UpdatesState::Done(list) => {
@@ -2081,17 +2174,17 @@ fn updates_rows(app: &AllyApp) -> Vec<Row> {
                 RowId::UpdatesSummary,
                 "Status",
                 if newer == 0 {
-                    Control::InfoColoured("No updates available".into(), GOOD)
+                    Control::InfoColoured("No updates available".into(), theme().good)
                 } else {
-                    Control::InfoColoured(format!("{newer} update(s) available"), WARN)
+                    Control::InfoColoured(format!("{newer} update(s) available"), theme().warn)
                 },
             ));
             for (i, assessed) in list.iter().enumerate() {
                 let installed = assessed.installed_version.as_deref().unwrap_or("unknown");
                 let (status_text, colour) = match assessed.status {
-                    UpdateStatus::Newer => ("Update", WARN),
-                    UpdateStatus::UpToDate => ("Up to date", GOOD),
-                    UpdateStatus::Unknown => ("Unknown", MUTED),
+                    UpdateStatus::Newer => ("Update", theme().warn),
+                    UpdateStatus::UpToDate => ("Up to date", theme().good),
+                    UpdateStatus::Unknown => ("Unknown", theme().muted),
                 };
                 let mut row = Row::new(
                     RowId::UpdateRow(i),
@@ -2251,8 +2344,14 @@ fn system_rows(app: &AllyApp, settings: &Settings) -> Vec<Row> {
         Row::new(
             RowId::AboutPlanned,
             "Planned",
-            Control::Info("Game Bar quick-settings widget · Overlay · AutoTDP · gyro".into()),
+            Control::Info("Overlay · AutoTDP · gyro".into()),
         ),
+        Row::new(
+            RowId::AboutCredits,
+            "Button icons",
+            Control::Info("Zacksly · CC BY 3.0 · zacksly.itch.io".into()),
+        )
+        .hint("Xbox Series Button Icons and Controls by Zacksly, licensed under CC BY 3.0. Monochrome glyphs are recolored to match your Windows theme."),
         Row::new(
             RowId::Quit,
             "Quit ally-ally + daemon",
@@ -2324,21 +2423,18 @@ impl AllyApp {
         };
 
         div()
-            .h(layout.s(72.).max(px(46.)))
+            .h(layout.s(56.).max(px(42.)))
             .flex()
             .flex_row()
             .items_center()
             .gap(layout.s(16.))
             .px(layout.s(24.))
             .overflow_hidden()
-            .bg(rgb(PANEL))
-            .border_b_1()
-            .border_color(rgb(BORDER))
             .child(
                 div()
                     .flex_shrink_0()
-                    .text_size(layout.s(20.))
-                    .font_weight(FontWeight::BOLD)
+                    .text_size(layout.s(16.))
+                    .font_weight(FontWeight::SEMIBOLD)
                     .child("ally-ally"),
             )
             .when(!layout.narrow(), |this| {
@@ -2346,7 +2442,7 @@ impl AllyApp {
                     div()
                         .flex_shrink_0()
                         .text_size(layout.s(16.))
-                        .text_color(rgb(MUTED))
+                        .text_color(rgb(theme().muted))
                         .child(self.system.model.label()),
                 )
             })
@@ -2356,8 +2452,8 @@ impl AllyApp {
                         .px_2()
                         .py_1()
                         .rounded_md()
-                        .bg(rgb(ACCENT_SOFT))
-                        .text_color(rgb(WARN))
+                        .bg(rgb(theme().accent_soft))
+                        .text_color(rgb(theme().warn))
                         .text_sm()
                         .font_weight(FontWeight::BOLD)
                         .child("MOCK"),
@@ -2370,7 +2466,7 @@ impl AllyApp {
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_size(layout.s(16.))
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(theme().muted))
                     .child(stats),
             )
             .child(
@@ -2392,34 +2488,38 @@ impl AllyApp {
                 div()
                     .id(gpui::ElementId::named_usize("page", page.index()))
                     .flex_shrink_0()
-                    .min_h(layout.s(52.).max(px(38.)))
+                    .min_h(layout.s(44.).max(px(36.)))
                     .flex()
                     .flex_row()
                     .items_center()
                     .gap(layout.s(12.))
                     .px(layout.s(12.))
                     .py(layout.s(6.))
-                    .rounded_lg()
+                    .rounded_md()
                     .cursor_pointer()
-                    .when(selected, |this| this.bg(rgb(CARD_SELECTED)))
-                    .hover(|this| this.bg(rgb(CARD)))
+                    .when(selected, |this| this.bg(rgb(theme().card_selected)))
+                    .hover(|this| this.bg(rgb(theme().card)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.goto_page(page);
                         cx.notify();
                     }))
                     .child(div().w(px(4.)).h(px(28.)).rounded_full().bg(if selected {
-                        rgb(ACCENT)
+                        rgb(theme().accent)
                     } else {
-                        rgb(PANEL)
+                        rgb(theme().panel)
                     }))
                     .child(
                         div()
                             .flex_1()
                             .min_w(px(0.))
                             .whitespace_normal()
-                            .text_size(layout.s(18.))
+                            .text_size(layout.s(16.))
                             .when(selected, |this| this.font_weight(FontWeight::SEMIBOLD))
-                            .text_color(if selected { rgb(TEXT) } else { rgb(MUTED) })
+                            .text_color(if selected {
+                                rgb(theme().text)
+                            } else {
+                                rgb(theme().muted)
+                            })
                             .child(page.label()),
                     )
                     .when(page == Page::Updates && newer > 0, |this| {
@@ -2431,7 +2531,7 @@ impl AllyApp {
                                 .items_center()
                                 .justify_center()
                                 .rounded_full()
-                                .bg(rgb(ACCENT))
+                                .bg(rgb(theme().accent))
                                 .text_sm()
                                 .font_weight(FontWeight::BOLD)
                                 .child(format!("{newer}")),
@@ -2449,10 +2549,7 @@ impl AllyApp {
             .flex()
             .flex_col()
             .gap_1()
-            .p(layout.s(16.))
-            .bg(rgb(PANEL))
-            .border_r_1()
-            .border_color(rgb(BORDER))
+            .p(layout.s(12.))
             .children(items)
             .child(div().flex_1())
             .child(
@@ -2461,7 +2558,7 @@ impl AllyApp {
                     .min_w(px(0.))
                     .whitespace_normal()
                     .text_size(layout.s(14.))
-                    .text_color(rgb(FAINT))
+                    .text_color(rgb(theme().faint))
                     .child("LB / RB switch page"),
             )
     }
@@ -2479,16 +2576,34 @@ impl AllyApp {
                     .gap(layout.s(12.))
                     .child(
                         div()
+                            .relative()
                             .w(px(bar_width))
-                            .h(layout.s(10.).max(px(7.)))
-                            .rounded_full()
-                            .bg(rgb(BORDER))
+                            .h(px(20.))
+                            .flex()
+                            .items_center()
                             .child(
                                 div()
-                                    .w(px(bar_width * fraction))
-                                    .h_full()
+                                    .w_full()
+                                    .h(px(4.))
                                     .rounded_full()
-                                    .bg(rgb(ACCENT)),
+                                    .bg(rgb(theme().border))
+                                    .child(
+                                        div()
+                                            .w(px(bar_width * fraction))
+                                            .h_full()
+                                            .rounded_full()
+                                            .bg(rgb(theme().accent)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left(px((bar_width * fraction - 9.).max(0.)))
+                                    .size(px(18.))
+                                    .rounded_full()
+                                    .bg(rgb(theme().accent))
+                                    .border_2()
+                                    .border_color(rgb(theme().card)),
                             ),
                     )
                     .child(
@@ -2509,20 +2624,37 @@ impl AllyApp {
                 .gap(layout.s(12.))
                 .child(
                     div()
-                        .w(px(56.))
-                        .h(px(30.))
+                        .w(px(44.))
+                        .h(px(24.))
                         .rounded_full()
-                        .p_1()
+                        .p(px(3.))
                         .flex()
-                        .when(*on, |this| this.justify_end().bg(rgb(ACCENT)))
-                        .when(!*on, |this| this.justify_start().bg(rgb(BORDER)))
-                        .child(div().size(px(22.)).rounded_full().bg(rgb(TEXT))),
+                        .border_1()
+                        .when(*on, |this| {
+                            this.justify_end()
+                                .bg(rgb(theme().accent))
+                                .border_color(rgb(theme().accent))
+                        })
+                        .when(!*on, |this| {
+                            this.justify_start()
+                                .bg(rgb(theme().card))
+                                .border_color(rgb(theme().faint))
+                        })
+                        .child(div().size(px(16.)).rounded_full().bg(if *on {
+                            rgb(0xFFFFFF)
+                        } else {
+                            rgb(theme().muted)
+                        })),
                 )
                 .child(
                     div()
                         .min_w(layout.s(40.))
                         .text_size(layout.s(16.))
-                        .text_color(if *on { rgb(TEXT) } else { rgb(MUTED) })
+                        .text_color(if *on {
+                            rgb(theme().text)
+                        } else {
+                            rgb(theme().muted)
+                        })
                         .child(if *on { "On" } else { "Off" }),
                 )
                 .into_any_element(),
@@ -2533,7 +2665,12 @@ impl AllyApp {
                 .flex_shrink_0()
                 .gap(layout.s(8.))
                 .text_size(layout.s(18.))
-                .child(div().flex_shrink_0().text_color(rgb(FAINT)).child("‹"))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_color(rgb(theme().faint))
+                        .child("‹"),
+                )
                 .child(
                     div()
                         .min_w(px((layout.width * 0.11).clamp(76., 150.)))
@@ -2543,7 +2680,7 @@ impl AllyApp {
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(text.clone()),
                 )
-                .child(div().text_color(rgb(FAINT)).child("›"))
+                .child(div().text_color(rgb(theme().faint)).child("›"))
                 .into_any_element(),
             Control::Picker(text) => div()
                 .flex()
@@ -2560,7 +2697,7 @@ impl AllyApp {
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(text.clone()),
                 )
-                .child(div().text_color(rgb(FAINT)).child("›"))
+                .child(div().text_color(rgb(theme().faint)).child("›"))
                 .into_any_element(),
             Control::Action(text) => div()
                 .flex_shrink_0()
@@ -2570,10 +2707,9 @@ impl AllyApp {
                 .text_size(layout.s(16.))
                 .px(layout.s(16.))
                 .py(layout.s(8.))
-                .rounded_lg()
-                .bg(rgb(ACCENT_SOFT))
-                .border_1()
-                .border_color(rgb(ACCENT))
+                .rounded_md()
+                .bg(rgb(theme().accent))
+                .text_color(rgb(0xFFFFFF))
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(text.clone())
                 .into_any_element(),
@@ -2585,7 +2721,7 @@ impl AllyApp {
                 .overflow_hidden()
                 .text_size(layout.s(16.))
                 .text_right()
-                .text_color(rgb(MUTED))
+                .text_color(rgb(theme().muted))
                 .child(text.clone())
                 .into_any_element(),
             Control::InfoColoured(text, colour) => div()
@@ -2599,32 +2735,6 @@ impl AllyApp {
                 .text_color(rgb(*colour))
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(text.clone())
-                .into_any_element(),
-            Control::Swatch(colour, text) => div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .flex_shrink_0()
-                .gap(layout.s(12.))
-                .child(
-                    div()
-                        .size(px(28.))
-                        .rounded_md()
-                        .border_1()
-                        .border_color(rgb(BORDER))
-                        .bg(rgb(((colour[0] as u32) << 16)
-                            | ((colour[1] as u32) << 8)
-                            | colour[2] as u32)),
-                )
-                .child(
-                    div()
-                        .max_w(px((layout.width * 0.2).clamp(100., 240.)))
-                        .whitespace_normal()
-                        .text_size(layout.s(16.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(text.clone()),
-                )
-                .child(div().text_color(rgb(FAINT)).child("›"))
                 .into_any_element(),
         }
     }
@@ -2642,14 +2752,13 @@ impl AllyApp {
                 children.push(
                     div()
                         .flex_shrink_0()
-                        .pt(layout.s(16.))
-                        .pb_1()
+                        .pt(layout.s(24.))
+                        .pb(layout.s(8.))
                         .min_w(px(0.))
                         .whitespace_normal()
-                        .text_size(layout.s(14.))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(FAINT))
-                        .child(section.to_uppercase())
+                        .text_size(layout.s(17.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(section.to_string())
                         .into_any_element(),
                 );
             }
@@ -2667,19 +2776,20 @@ impl AllyApp {
                     .flex_row()
                     .items_center()
                     .gap(layout.s(16.))
-                    .px(layout.s(20.))
-                    .py(layout.s(16.))
+                    .px(layout.s(16.))
+                    .py(layout.s(14.))
                     .overflow_hidden()
-                    .rounded_xl()
+                    .rounded_lg()
                     .border_1()
                     .cursor_pointer()
                     .when(is_selected, |this| {
-                        this.bg(rgb(CARD_SELECTED)).border_color(rgb(ACCENT))
+                        this.bg(rgb(theme().card_selected))
+                            .border_color(rgb(theme().accent))
                     })
                     .when(!is_selected, |this| {
-                        this.bg(rgb(CARD)).border_color(rgb(BORDER))
+                        this.bg(rgb(theme().card)).border_color(rgb(theme().border))
                     })
-                    .hover(|this| this.bg(rgb(CARD_SELECTED)))
+                    .hover(|this| this.bg(rgb(theme().card_selected)))
                     .on_click(
                         cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
                             this.selected[this.page.index()] = i;
@@ -2701,8 +2811,6 @@ impl AllyApp {
                                 RowId::Binding(_)
                                 | RowId::Oem(_)
                                 | RowId::PaddleBinding(_)
-                                | RowId::RgbColour
-                                | RowId::RgbColour2
                                 | RowId::BrightnessUp
                                 | RowId::BrightnessDown
                                 | RowId::ChargeFullOnce
@@ -2724,8 +2832,15 @@ impl AllyApp {
                             .flex_shrink_0()
                             .self_stretch()
                             .rounded_full()
-                            .bg(if is_selected { rgb(ACCENT) } else { rgb(CARD) }),
+                            .bg(if is_selected {
+                                rgb(theme().accent)
+                            } else {
+                                rgb(theme().card)
+                            }),
                     )
+                    .when_some(row.glyph, |this, glyph| {
+                        this.child(glyph.element(layout.s(36.).as_f32()))
+                    })
                     .child(
                         // min_w(0) is the wrap fix: without it this flex
                         // item cannot shrink below its unwrapped text
@@ -2756,7 +2871,7 @@ impl AllyApp {
                                         .min_w(px(0.))
                                         .whitespace_normal()
                                         .text_size(layout.s(14.))
-                                        .text_color(rgb(MUTED))
+                                        .text_color(rgb(theme().muted))
                                         .child(hint),
                                 )
                             }),
@@ -2773,8 +2888,8 @@ impl AllyApp {
             .min_h(px(0.))
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
-            .px(layout.s(24.))
-            .pb(layout.s(24.))
+            .px(layout.s(32.))
+            .pb(layout.s(32.))
             .flex()
             .flex_col()
             .gap_2()
@@ -2801,8 +2916,8 @@ impl AllyApp {
                     .overflow_hidden()
                     .rounded_lg()
                     .cursor_pointer()
-                    .when(is_selected, |this| this.bg(rgb(CARD_SELECTED)))
-                    .hover(|this| this.bg(rgb(CARD_SELECTED)))
+                    .when(is_selected, |this| this.bg(rgb(theme().card_selected)))
+                    .hover(|this| this.bg(rgb(theme().card_selected)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
                         if let Some(picker) = &mut this.picker {
@@ -2816,20 +2931,12 @@ impl AllyApp {
                             .w(px(4.))
                             .h(px(24.))
                             .rounded_full()
-                            .bg(if is_selected { rgb(ACCENT) } else { rgb(PANEL) }),
+                            .bg(if is_selected {
+                                rgb(theme().accent)
+                            } else {
+                                rgb(theme().panel)
+                            }),
                     )
-                    .when_some(option.swatch, |this, colour| {
-                        this.child(
-                            div()
-                                .size(px(24.))
-                                .rounded_md()
-                                .border_1()
-                                .border_color(rgb(BORDER))
-                                .bg(rgb(((colour[0] as u32) << 16)
-                                    | ((colour[1] as u32) << 8)
-                                    | colour[2] as u32)),
-                        )
-                    })
                     .child(
                         div()
                             .flex_1()
@@ -2863,8 +2970,8 @@ impl AllyApp {
                         .flex_col()
                         .rounded_2xl()
                         .border_1()
-                        .border_color(rgb(BORDER))
-                        .bg(rgb(PANEL))
+                        .border_color(rgb(theme().border))
+                        .bg(rgb(theme().panel))
                         .shadow_xl()
                         .occlude()
                         .child(
@@ -2872,7 +2979,7 @@ impl AllyApp {
                                 .px(layout.s(20.))
                                 .py(layout.s(16.))
                                 .border_b_1()
-                                .border_color(rgb(BORDER))
+                                .border_color(rgb(theme().border))
                                 .flex()
                                 .flex_row()
                                 .items_center()
@@ -2891,7 +2998,7 @@ impl AllyApp {
                                         div()
                                             .flex_shrink_0()
                                             .text_size(layout.s(14.))
-                                            .text_color(rgb(MUTED))
+                                            .text_color(rgb(theme().muted))
                                             .child("A select · B cancel"),
                                     )
                                 }),
@@ -2936,8 +3043,8 @@ impl AllyApp {
                         .py(layout.s(12.))
                         .rounded_xl()
                         .border_1()
-                        .border_color(rgb(BORDER))
-                        .bg(rgb(CARD_SELECTED))
+                        .border_color(rgb(theme().border))
+                        .bg(rgb(theme().card_selected))
                         .shadow_xl()
                         .child(message.clone()),
                 )
@@ -2961,8 +3068,9 @@ impl Render for AllyApp {
             .overflow_hidden()
             .flex()
             .flex_col()
-            .bg(rgb(BG))
-            .text_color(rgb(TEXT))
+            .bg(rgb(theme().bg))
+            .text_color(rgb(theme().text))
+            .font_family("Segoe UI Variable Text")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 this.handle_key(event, window, cx);
@@ -2985,12 +3093,13 @@ impl Render for AllyApp {
                             .flex_col()
                             .child(
                                 div()
-                                    .px(layout.s(24.))
-                                    .pt(layout.s(20.))
+                                    .px(layout.s(32.))
+                                    .pt(layout.s(16.))
+                                    .pb(layout.s(8.))
                                     .min_w(px(0.))
                                     .whitespace_normal()
-                                    .text_size(layout.s(24.))
-                                    .font_weight(FontWeight::BOLD)
+                                    .text_size(layout.s(30.))
+                                    .font_weight(FontWeight::SEMIBOLD)
                                     .child(self.page.label()),
                             )
                             .child(self.render_rows(&rows, layout, cx)),
@@ -3005,19 +3114,16 @@ impl Render for AllyApp {
                     .gap(layout.s(24.))
                     .px(layout.s(24.))
                     .overflow_hidden()
-                    .bg(rgb(PANEL))
-                    .border_t_1()
-                    .border_color(rgb(BORDER))
                     .text_size(layout.s(14.))
-                    .text_color(rgb(MUTED))
-                    .child(div().flex_shrink_0().child("D-pad navigate"))
-                    .child(div().flex_shrink_0().child("A select"))
+                    .text_color(rgb(theme().muted))
+                    .child(hint(Glyph::DpadU, "Navigate", layout))
+                    .child(hint(Glyph::A, "Select", layout))
                     .when(!layout.narrow(), |this| {
-                        this.child(div().flex_shrink_0().child("← → adjust"))
+                        this.child(hint(Glyph::DpadL, "Adjust", layout))
                     })
-                    .child(div().flex_shrink_0().child("B close"))
+                    .child(hint(Glyph::B, "Close", layout))
                     .when(layout.width >= 900., |this| {
-                        this.child(div().flex_shrink_0().child("LB / RB page"))
+                        this.child(hint(Glyph::Lb, "Page", layout))
                     })
                     .child(div().flex_1().min_w(px(0.)))
                     .child(format!("{} / {}", self.page.index() + 1, Page::ALL.len())),

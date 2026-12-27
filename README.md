@@ -143,6 +143,14 @@ Protocol knowledge is from the excellent
 [hhd](https://github.com/hhd-dev/hhd) projects. ally-ally is not
 affiliated with ASUS. ROG and Armoury Crate are ASUS trademarks.
 
+## Credits
+
+Button Icons and Controls were created by Zacksly (Licensed under
+CC BY 3.0 - https://zacksly.itch.io). Source:
+https://zacksly.itch.io/xbox-series-button-icons-and-controls.
+Monochrome glyphs are recolored at runtime to match the Windows
+theme; see `assets/buttons/ATTRIBUTION.md`.
+
 ## License
 
 MIT
