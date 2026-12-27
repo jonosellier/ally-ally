@@ -398,6 +398,8 @@ fn create_start_menu_shortcut(ui_exe: &Path) -> Result<()> {
                 let dir_w = wide(&dir.display().to_string());
                 let _ = link.SetWorkingDirectory(PCWSTR(dir_w.as_ptr()));
             }
+            // Shortcut icon = the UI exe's embedded icon.
+            let _ = link.SetIconLocation(PCWSTR(exe_w.as_ptr()), 0);
             let desc_w = wide("ally-ally — ROG Ally control app");
             let _ = link.SetDescription(PCWSTR(desc_w.as_ptr()));
             let persist: IPersistFile = link.cast().context("IPersistFile")?;
