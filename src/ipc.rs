@@ -1,8 +1,7 @@
 //! Local IPC between the ally-ally daemon and its clients: the Xbox Game
 //! Bar quick-settings widget (sandboxed UWP) and the fullscreen GPUI UI.
 //!
-//! They meet at a named pipe, `\\.\pipe\LOCAL\ally-ally` (the `LOCAL\`
-//! prefix is required for pipes a packaged app may open), speaking
+//! They meet at a named pipe, `\\.\pipe\ally-ally`, speaking
 //! newline-delimited JSON, one request per connection. Off Windows (dev /
 //! mock) the same protocol runs over a Unix domain socket.
 //!
@@ -39,7 +38,12 @@ use crate::updates::InstalledDriver;
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 
-pub const PIPE_NAME: &str = r"\\.\pipe\LOCAL\ally-ally";
+/// Unqualified pipe name: from a packaged app, `\\.\pipe\LOCAL\name`
+/// is rewritten into the package's private namespace, so a widget
+/// client can never see an unpackaged server's LOCAL pipe. The DACL
+/// (Everyone + ALL APPLICATION PACKAGES + widget package SID) is what
+/// grants the AppContainer access to the unqualified pipe.
+pub const PIPE_NAME: &str = r"\\.\pipe\ally-ally";
 
 /// Unix-socket path used off Windows (dev/mock only).
 #[cfg(not(windows))]

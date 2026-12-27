@@ -46,9 +46,10 @@ namespace AllyAllyWidget
     /// <summary>
     /// Client for the ally-ally daemon's named-pipe IPC.
     ///
-    /// The daemon (unpackaged Rust process) serves \\.\pipe\LOCAL\ally-ally.
-    /// The LOCAL\ prefix is what makes the pipe reachable from a packaged
-    /// (AppContainer) app; Microsoft's Game Bar "Communicating with desktop
+    /// The daemon (unpackaged Rust process) serves \\.\pipe\ally-ally.
+    /// No LOCAL\ prefix: from a packaged app that name is rewritten into
+    /// the package's private namespace and never reaches an unpackaged
+    /// server. Microsoft's Game Bar "Communicating with desktop
     /// apps" guide additionally requires the daemon to grant access to
     /// Everyone (SECURITY_WORLD_SID_AUTHORITY) plus this package's SID in
     /// the pipe ACL.
@@ -58,7 +59,7 @@ namespace AllyAllyWidget
     /// </summary>
     public static class DaemonClient
     {
-        private const string PipeName = "LOCAL\\ally-ally";
+        private const string PipeName = "ally-ally";
         private const int ConnectTimeoutMs = 1500;
 
         public static Task<DaemonState> GetStateAsync()
