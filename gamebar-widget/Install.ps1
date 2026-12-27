@@ -35,6 +35,14 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
+# Transcript so failures are diagnosable when run elevated by the
+# installer (whose captured output would otherwise be lost).
+try {
+    $logDir = Join-Path $env:LOCALAPPDATA 'ally-ally\logs'
+    if (-not (Test-Path $logDir)) { New-Item -ItemType Directory -Path $logDir -Force | Out-Null }
+    Start-Transcript -Path (Join-Path $logDir 'widget-install.log') -Append | Out-Null
+} catch { }
+
 $PackageName = 'AllyAlly.GameBarWidget'
 $AppId = 'App'
 $GamingConfigKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\GamingConfiguration'
