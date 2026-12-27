@@ -233,6 +233,15 @@ if (Test-Path $depsDir) {
     if ($deps) { $dependencyArgs['DependencyPath'] = $deps }
 }
 
+# Same version + different contents (every CI build signs with a fresh
+# throwaway cert) is blocked by Windows with 0x80073CFB. The widget
+# holds no state, so remove any existing package first.
+$existing = Get-AppxPackage -Name $PackageName | Select-Object -First 1
+if ($null -ne $existing) {
+    Write-Host "Removing existing $($existing.PackageFullName)..."
+    $existing | Remove-AppxPackage
+}
+
 try {
     Add-AppxPackage -Path $packageFile `
         -ForceApplicationShutdown -ForceUpdateFromAnyVersion @dependencyArgs
