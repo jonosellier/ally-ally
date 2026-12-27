@@ -167,6 +167,8 @@ enum Glyph {
     Rt,
     Ls,
     Rs,
+    DpadX,
+    DpadY,
     DpadU,
     DpadD,
     DpadL,
@@ -190,6 +192,8 @@ impl Glyph {
             Glyph::Rt => include_bytes!("../assets/buttons/rt.png"),
             Glyph::Ls => include_bytes!("../assets/buttons/ls.png"),
             Glyph::Rs => include_bytes!("../assets/buttons/rs.png"),
+            Glyph::DpadX => include_bytes!("../assets/buttons/dpad-x.png"),
+            Glyph::DpadY => include_bytes!("../assets/buttons/dpad-y.png"),
             Glyph::DpadU => include_bytes!("../assets/buttons/dpad-u.png"),
             Glyph::DpadD => include_bytes!("../assets/buttons/dpad-d.png"),
             Glyph::DpadL => include_bytes!("../assets/buttons/dpad-l.png"),
@@ -240,14 +244,30 @@ impl Glyph {
     }
 }
 
-fn hint(glyph: Glyph, label: &'static str, layout: Layout) -> gpui::AnyElement {
+fn hint(
+    glyphs: impl IntoIterator<Item = Glyph>,
+    label: &'static str,
+    layout: Layout,
+) -> gpui::AnyElement {
+    let glyph_size = layout.s(24.).as_f32();
+    let glyphs = glyphs
+        .into_iter()
+        .map(|glyph| glyph.element(glyph_size))
+        .collect::<Vec<_>>();
+
     div()
         .flex()
         .flex_row()
         .items_center()
         .flex_shrink_0()
         .gap(layout.s(8.))
-        .child(glyph.element(layout.s(24.).as_f32()))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(layout.s(4.))
+                .children(glyphs),
+        )
         .child(label)
         .into_any_element()
 }
@@ -282,7 +302,8 @@ fn glyph_for_control(control: ControlId) -> Option<Glyph> {
 /// 1920x1080 panel at 125-150% Windows scaling reports ~1536x864 or
 /// 1280x720 logical pixels, so nothing may assume 1920 wide: fixed widths
 /// (264px sidebar, 220px slider, 900px toast) and unwrapped text overflow
-/// at those sizes. `scale` shrinks paddings/fonts; text containers also
+/// at those sizes. `scale` keeps those dimensions responsive and applies the
+/// 150% UI zoom; text containers also
 /// get `min_w(0)` so flex layout can shrink them below their unwrapped
 /// content width and the text actually wraps (GPUI text defaults to
 /// WhiteSpace::Normal, but a flex item's automatic minimum size is its
@@ -295,13 +316,14 @@ struct Layout {
 }
 
 impl Layout {
+    const UI_SCALE: f32 = 1.5;
+
     fn from_window(window: &Window) -> Self {
         let size = window.bounds().size;
         let width = size.width.as_f32().max(320.);
         let height = size.height.as_f32().max(240.);
-        // Full size at >=1600x900 logical; ~0.8 at 1280x720, ~0.64 at
-        // 1024x576, floored so text stays readable on tiny windows.
-        let scale = (width / 1600.).min(height / 900.).clamp(0.6, 1.0);
+        // Preserve responsive scaling, then apply the requested 150% UI size.
+        let scale = (width / 1600.).min(height / 900.).clamp(0.6, 1.0) * Self::UI_SCALE;
         Layout {
             width,
             height,
@@ -314,12 +336,16 @@ impl Layout {
         px(value * self.scale)
     }
 
+    fn design_width(&self) -> f32 {
+        self.width / self.scale
+    }
+
     fn sidebar_width(&self) -> gpui::Pixels {
-        px((self.width * 0.17).clamp(148., 264.))
+        self.s((self.width * 0.17).clamp(148., 264.))
     }
 
     fn narrow(&self) -> bool {
-        self.width < 1150.
+        self.design_width() < 1150.
     }
 }
 
@@ -2394,7 +2420,7 @@ impl AllyApp {
         };
         // Drop lower-priority stats as width shrinks so the header never
         // overflows: GPU temp first, then CPU temp / power source.
-        let stats = if layout.width >= 1400. {
+        let stats = if layout.design_width() >= 1400. {
             format!(
                 "{} · {} W   CPU {}   GPU {}   Battery {} ({})",
                 settings.active_mode.label(),
@@ -2404,7 +2430,7 @@ impl AllyApp {
                 battery,
                 power,
             )
-        } else if layout.width >= 1050. {
+        } else if layout.design_width() >= 1050. {
             format!(
                 "{} · {} W   CPU {}   Battery {} ({})",
                 settings.active_mode.label(),
@@ -2423,7 +2449,7 @@ impl AllyApp {
         };
 
         div()
-            .h(layout.s(56.).max(px(42.)))
+            .h(layout.s(56.).max(layout.s(42.)))
             .flex()
             .flex_row()
             .items_center()
@@ -2449,12 +2475,12 @@ impl AllyApp {
             .when(self.mock, |this| {
                 this.child(
                     div()
-                        .px_2()
-                        .py_1()
+                        .px(layout.s(8.))
+                        .py(layout.s(4.))
                         .rounded_md()
                         .bg(rgb(theme().accent_soft))
                         .text_color(rgb(theme().warn))
-                        .text_sm()
+                        .text_size(layout.s(14.))
                         .font_weight(FontWeight::BOLD)
                         .child("MOCK"),
                 )
@@ -2485,10 +2511,20 @@ impl AllyApp {
             .map(|page| {
                 let selected = *page == self.page;
                 let page = *page;
+                let selection_bar =
+                    div()
+                        .w(layout.s(4.))
+                        .h(layout.s(28.))
+                        .rounded_full()
+                        .bg(if selected {
+                            rgb(theme().accent)
+                        } else {
+                            rgb(theme().panel)
+                        });
                 div()
                     .id(gpui::ElementId::named_usize("page", page.index()))
                     .flex_shrink_0()
-                    .min_h(layout.s(44.).max(px(36.)))
+                    .min_h(layout.s(44.).max(layout.s(36.)))
                     .flex()
                     .flex_row()
                     .items_center()
@@ -2503,11 +2539,7 @@ impl AllyApp {
                         this.goto_page(page);
                         cx.notify();
                     }))
-                    .child(div().w(px(4.)).h(px(28.)).rounded_full().bg(if selected {
-                        rgb(theme().accent)
-                    } else {
-                        rgb(theme().panel)
-                    }))
+                    .child(selection_bar)
                     .child(
                         div()
                             .flex_1()
@@ -2525,14 +2557,14 @@ impl AllyApp {
                     .when(page == Page::Updates && newer > 0, |this| {
                         this.child(
                             div()
-                                .min_w(px(26.))
-                                .h(px(26.))
+                                .min_w(layout.s(26.))
+                                .h(layout.s(26.))
                                 .flex()
                                 .items_center()
                                 .justify_center()
                                 .rounded_full()
                                 .bg(rgb(theme().accent))
-                                .text_sm()
+                                .text_size(layout.s(14.))
                                 .font_weight(FontWeight::BOLD)
                                 .child(format!("{newer}")),
                         )
@@ -2548,7 +2580,7 @@ impl AllyApp {
             .overflow_hidden()
             .flex()
             .flex_col()
-            .gap_1()
+            .gap(layout.s(4.))
             .p(layout.s(12.))
             .children(items)
             .child(div().flex_1())
@@ -2567,7 +2599,7 @@ impl AllyApp {
         match control {
             Control::Slider { fraction, text } => {
                 // Bar shrinks with the window; the value stays readable.
-                let bar_width = (layout.width * 0.15).clamp(84., 220.);
+                let bar_width = layout.s((layout.width * 0.15).clamp(84., 220.)).as_f32();
                 div()
                     .flex()
                     .flex_row()
@@ -2578,13 +2610,13 @@ impl AllyApp {
                         div()
                             .relative()
                             .w(px(bar_width))
-                            .h(px(20.))
+                            .h(layout.s(20.))
                             .flex()
                             .items_center()
                             .child(
                                 div()
                                     .w_full()
-                                    .h(px(4.))
+                                    .h(layout.s(4.))
                                     .rounded_full()
                                     .bg(rgb(theme().border))
                                     .child(
@@ -2598,8 +2630,10 @@ impl AllyApp {
                             .child(
                                 div()
                                     .absolute()
-                                    .left(px((bar_width * fraction - 9.).max(0.)))
-                                    .size(px(18.))
+                                    .left(
+                                        px((bar_width * fraction - layout.s(9.).as_f32()).max(0.)),
+                                    )
+                                    .size(layout.s(18.))
                                     .rounded_full()
                                     .bg(rgb(theme().accent))
                                     .border_2()
@@ -2624,10 +2658,10 @@ impl AllyApp {
                 .gap(layout.s(12.))
                 .child(
                     div()
-                        .w(px(44.))
-                        .h(px(24.))
+                        .w(layout.s(44.))
+                        .h(layout.s(24.))
                         .rounded_full()
-                        .p(px(3.))
+                        .p(layout.s(3.))
                         .flex()
                         .border_1()
                         .when(*on, |this| {
@@ -2640,7 +2674,7 @@ impl AllyApp {
                                 .bg(rgb(theme().card))
                                 .border_color(rgb(theme().faint))
                         })
-                        .child(div().size(px(16.)).rounded_full().bg(if *on {
+                        .child(div().size(layout.s(16.)).rounded_full().bg(if *on {
                             rgb(0xFFFFFF)
                         } else {
                             rgb(theme().muted)
@@ -2673,8 +2707,8 @@ impl AllyApp {
                 )
                 .child(
                     div()
-                        .min_w(px((layout.width * 0.11).clamp(76., 150.)))
-                        .max_w(px((layout.width * 0.22).clamp(110., 240.)))
+                        .min_w(layout.s((layout.width * 0.11).clamp(76., 150.)))
+                        .max_w(layout.s((layout.width * 0.22).clamp(110., 240.)))
                         .whitespace_normal()
                         .text_center()
                         .font_weight(FontWeight::SEMIBOLD)
@@ -2691,7 +2725,7 @@ impl AllyApp {
                 .text_size(layout.s(18.))
                 .child(
                     div()
-                        .max_w(px((layout.width * 0.24).clamp(120., 300.)))
+                        .max_w(layout.s((layout.width * 0.24).clamp(120., 300.)))
                         .whitespace_normal()
                         .text_right()
                         .font_weight(FontWeight::SEMIBOLD)
@@ -2701,7 +2735,7 @@ impl AllyApp {
                 .into_any_element(),
             Control::Action(text) => div()
                 .flex_shrink_0()
-                .max_w(px((layout.width * 0.26).clamp(130., 320.)))
+                .max_w(layout.s((layout.width * 0.26).clamp(130., 320.)))
                 .whitespace_normal()
                 .text_center()
                 .text_size(layout.s(16.))
@@ -2716,7 +2750,7 @@ impl AllyApp {
             Control::Info(text) => div()
                 .flex_shrink(1.)
                 .min_w(px(0.))
-                .max_w(px((layout.width * 0.36).clamp(150., 560.)))
+                .max_w(layout.s((layout.width * 0.36).clamp(150., 560.)))
                 .whitespace_normal()
                 .overflow_hidden()
                 .text_size(layout.s(16.))
@@ -2727,7 +2761,7 @@ impl AllyApp {
             Control::InfoColoured(text, colour) => div()
                 .flex_shrink(1.)
                 .min_w(px(0.))
-                .max_w(px((layout.width * 0.36).clamp(150., 560.)))
+                .max_w(layout.s((layout.width * 0.36).clamp(150., 560.)))
                 .whitespace_normal()
                 .overflow_hidden()
                 .text_size(layout.s(16.))
@@ -2828,7 +2862,7 @@ impl AllyApp {
                     )
                     .child(
                         div()
-                            .w(px(4.))
+                            .w(layout.s(4.))
                             .flex_shrink_0()
                             .self_stretch()
                             .rounded_full()
@@ -2852,7 +2886,7 @@ impl AllyApp {
                             .overflow_hidden()
                             .flex()
                             .flex_col()
-                            .gap_1()
+                            .gap(layout.s(4.))
                             .child(
                                 div()
                                     .w_full()
@@ -2892,7 +2926,7 @@ impl AllyApp {
             .pb(layout.s(32.))
             .flex()
             .flex_col()
-            .gap_2()
+            .gap(layout.s(8.))
             .children(children)
     }
 
@@ -2904,6 +2938,16 @@ impl AllyApp {
             .enumerate()
             .map(|(i, option)| {
                 let is_selected = i == picker.selected;
+                let selection_bar =
+                    div()
+                        .w(layout.s(4.))
+                        .h(layout.s(24.))
+                        .rounded_full()
+                        .bg(if is_selected {
+                            rgb(theme().accent)
+                        } else {
+                            rgb(theme().panel)
+                        });
                 div()
                     .id(gpui::ElementId::named_usize("picker", i))
                     .flex_shrink_0()
@@ -2926,17 +2970,7 @@ impl AllyApp {
                         this.apply_picker_selection();
                         cx.notify();
                     }))
-                    .child(
-                        div()
-                            .w(px(4.))
-                            .h(px(24.))
-                            .rounded_full()
-                            .bg(if is_selected {
-                                rgb(theme().accent)
-                            } else {
-                                rgb(theme().panel)
-                            }),
-                    )
+                    .child(selection_bar)
                     .child(
                         div()
                             .flex_1()
@@ -2964,8 +2998,14 @@ impl AllyApp {
                 }))
                 .child(
                     div()
-                        .w(px(560f32.min(layout.width - 32.)))
-                        .max_h(px(760f32.min(layout.height - 32.)))
+                        .w(layout
+                            .s(560.)
+                            .min(px(layout.width - layout.s(32.).as_f32())))
+                        .max_h(
+                            layout
+                                .s(760.)
+                                .min(px(layout.height - layout.s(32.).as_f32())),
+                        )
                         .flex()
                         .flex_col()
                         .rounded_2xl()
@@ -3010,10 +3050,10 @@ impl AllyApp {
                                 .min_h(px(0.))
                                 .overflow_y_scroll()
                                 .track_scroll(&self.picker_scroll)
-                                .p_3()
+                                .p(layout.s(12.))
                                 .flex()
                                 .flex_col()
-                                .gap_1()
+                                .gap(layout.s(4.))
                                 .children(options),
                         ),
                 )
@@ -3035,7 +3075,7 @@ impl AllyApp {
                 .child(
                     div()
                         .min_w(px(0.))
-                        .max_w(px(900f32.min(layout.width * 0.92)))
+                        .max_w(layout.s(900.).min(px(layout.width * 0.92)))
                         .whitespace_normal()
                         .overflow_hidden()
                         .text_size(layout.s(16.))
@@ -3107,7 +3147,7 @@ impl Render for AllyApp {
             )
             .child(
                 div()
-                    .h(layout.s(48.).max(px(36.)))
+                    .h(layout.s(48.).max(layout.s(36.)))
                     .flex()
                     .flex_row()
                     .items_center()
@@ -3116,14 +3156,14 @@ impl Render for AllyApp {
                     .overflow_hidden()
                     .text_size(layout.s(14.))
                     .text_color(rgb(theme().muted))
-                    .child(hint(Glyph::DpadU, "Navigate", layout))
-                    .child(hint(Glyph::A, "Select", layout))
+                    .child(hint([Glyph::DpadY], "Navigate", layout))
+                    .child(hint([Glyph::A], "Select", layout))
                     .when(!layout.narrow(), |this| {
-                        this.child(hint(Glyph::DpadL, "Adjust", layout))
+                        this.child(hint([Glyph::DpadX], "Adjust", layout))
                     })
-                    .child(hint(Glyph::B, "Close", layout))
-                    .when(layout.width >= 900., |this| {
-                        this.child(hint(Glyph::Lb, "Page", layout))
+                    .child(hint([Glyph::B], "Close", layout))
+                    .when(layout.design_width() >= 900., |this| {
+                        this.child(hint([Glyph::Lb, Glyph::Rb], "Page", layout))
                     })
                     .child(div().flex_1().min_w(px(0.)))
                     .child(format!("{} / {}", self.page.index() + 1, Page::ALL.len())),
