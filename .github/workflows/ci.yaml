@@ -5,6 +5,12 @@ on:
     branches: [main]
     tags: ["v*"]
   pull_request:
+  workflow_dispatch:
+    inputs:
+      patch_installer_release:
+        description: "Release tag to replace ally-ally-installer.exe on (installer-only patch)"
+        required: false
+        type: string
 
 permissions:
   contents: write
@@ -268,5 +274,38 @@ jobs:
             ally-ally-gamebar-widget.zip `
             SHA256SUMS.txt `
             ally-ally-installer.exe `
+            --repo $env:GITHUB_REPOSITORY `
+            --clobber
+
+  patch-installer:
+    name: Patch installer on existing release
+    if: github.event_name == 'workflow_dispatch' && inputs.patch_installer_release != ''
+    runs-on: windows-latest
+    env:
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: "true"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust (stable, MSVC)
+        uses: dtolnay/rust-toolchain@stable
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: installer
+      - name: sccache
+        uses: mozilla-actions/sccache-action@v0.0.9
+      - name: Test
+        working-directory: installer
+        run: cargo test
+      - name: Build release
+        working-directory: installer
+        run: cargo build --release
+      - name: Replace installer asset on release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "${{ inputs.patch_installer_release }}" `
+            installer/target/release/ally-ally-installer.exe `
             --repo $env:GITHUB_REPOSITORY `
             --clobber
