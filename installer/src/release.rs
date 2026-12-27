@@ -5,7 +5,8 @@
 //!
 //! ```text
 //! https://github.com/jonosellier/ally-ally/releases/download/v{VERSION}/
-//!     ally-ally-win-x64.zip          (ally-ally.exe at zip root)
+//!     ally-ally-win-x64.zip          (ally-ally.exe + ally-ally-daemon.exe
+//!                                     at zip root)
 //!     ally-ally-gamebar-widget.zip   (Install.ps1 + .msix + .cer at root)
 //!     SHA256SUMS.txt                 ("<sha256>  <filename>" per line)
 //! ```
@@ -25,7 +26,7 @@ use std::path::PathBuf;
 
 /// Pinned release this installer installs. Bump with each release and
 /// rebuild the installer; never silently install "latest".
-pub const VERSION: &str = "0.1.0";
+pub const VERSION: &str = "0.0.2";
 
 pub const APP_ZIP: &str = "ally-ally-win-x64.zip";
 pub const WIDGET_ZIP: &str = "ally-ally-gamebar-widget.zip";
@@ -178,6 +179,9 @@ pub fn install_dir() -> PathBuf {
     PathBuf::from("ally-ally")
 }
 
+/// The UI exe (`ally-ally.exe`) in the install dir — shortcut and
+/// launch-after-install target. The daemon exe sits beside it; see
+/// `install::daemon_exe_path`.
 pub fn app_exe_path() -> PathBuf {
     install_dir().join("ally-ally.exe")
 }
@@ -252,7 +256,7 @@ cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc  ./SHA256SUMS.t
     fn base_url_pins_version() {
         assert_eq!(
             default_base_url(),
-            "https://github.com/jonosellier/ally-ally/releases/download/v0.1.0"
+            "https://github.com/jonosellier/ally-ally/releases/download/v0.0.2"
         );
         let source = Source::from_env_and_args(Some(PathBuf::from("/tmp/x")));
         assert!(matches!(source, Source::OfflineDir(_)));
