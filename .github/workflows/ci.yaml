@@ -13,6 +13,9 @@ jobs:
   windows:
     name: Windows build + test
     runs-on: windows-latest
+    env:
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: "true"
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust (stable, MSVC)
@@ -21,6 +24,8 @@ jobs:
           components: clippy, rustfmt
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
+      - name: sccache
+        uses: mozilla-actions/sccache-action@v0.0.9
       - name: Test
         run: cargo test
       - name: Build release
@@ -37,23 +42,30 @@ jobs:
   linux:
     name: Linux check + test (mock backend)
     runs-on: ubuntu-latest
+    env:
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: "true"
     steps:
       - uses: actions/checkout@v4
       - name: GPUI system deps
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential pkg-config libfontconfig-dev \
-            libwayland-dev libxkbcommon-dev libxcb1-dev libxkbcommon-x11-dev \
-            libvulkan-dev
+        uses: awalsh128/cache-apt-pkgs-action@latest
+        with:
+          packages: build-essential pkg-config libfontconfig-dev libwayland-dev libxkbcommon-dev libxcb1-dev libxkbcommon-x11-dev libvulkan-dev
+          version: 1.0
       - name: Install Rust (stable)
         uses: dtolnay/rust-toolchain@stable
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
+      - name: sccache
+        uses: mozilla-actions/sccache-action@v0.0.9
       - name: Test
         run: cargo test
   installer:
     name: Installer build + test
     runs-on: windows-latest
+    env:
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: "true"
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust (stable, MSVC)
@@ -64,6 +76,8 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: installer
+      - name: sccache
+        uses: mozilla-actions/sccache-action@v0.0.9
       - name: Test
         working-directory: installer
         run: cargo test
@@ -92,6 +106,13 @@ jobs:
       - name: Generate placeholder assets
         shell: pwsh
         run: ./gamebar-widget/Generate-Assets.ps1
+
+      - name: Cache NuGet packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ hashFiles('gamebar-widget/AllyAllyWidget.csproj') }}
+          restore-keys: nuget-
 
       - name: Restore NuGet packages
         run: nuget restore gamebar-widget/AllyAllyWidget.sln
