@@ -1,6 +1,6 @@
 [package]
 name = "ally-ally-installer"
-version = "0.0.4"
+version = "0.0.7"
 edition = "2024"
 description = "Controller-friendly bootstrapper installer for ally-ally (ROG Ally / Ally X)"
 license = "MIT"

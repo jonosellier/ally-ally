@@ -1,8 +1,7 @@
 //! Local IPC between the ally-ally daemon and its clients: the Xbox Game
 //! Bar quick-settings widget (sandboxed UWP) and the fullscreen GPUI UI.
 //!
-//! They meet at a named pipe, `\\.\pipe\LOCAL\ally-ally` (the `LOCAL\`
-//! prefix is required for pipes a packaged app may open), speaking
+//! They meet at a named pipe, `\\.\pipe\ally-ally`, speaking
 //! newline-delimited JSON, one request per connection. Off Windows (dev /
 //! mock) the same protocol runs over a Unix domain socket.
 //!
@@ -39,7 +38,12 @@ use crate::updates::InstalledDriver;
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 
-pub const PIPE_NAME: &str = r"\\.\pipe\LOCAL\ally-ally";
+/// Unqualified pipe name: from a packaged app, `\\.\pipe\LOCAL\name`
+/// is rewritten into the package's private namespace, so a widget
+/// client can never see an unpackaged server's LOCAL pipe. The DACL
+/// (Everyone + ALL APPLICATION PACKAGES + widget package SID) is what
+/// grants the AppContainer access to the unqualified pipe.
+pub const PIPE_NAME: &str = r"\\.\pipe\ally-ally";
 
 /// Unix-socket path used off Windows (dev/mock only).
 #[cfg(not(windows))]
@@ -539,7 +543,7 @@ mod windows_pipe {
         FlushFileBuffers, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
     };
     use windows::Win32::System::Pipes::{
-        ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
+        ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE,
         PIPE_TYPE_BYTE, PIPE_WAIT,
     };
     use windows::core::PCWSTR;
@@ -641,12 +645,20 @@ mod windows_pipe {
         // package SID may read/write. Local-only pipe; the protocol only
         // exposes ally-ally's own settings, which any local user could
         // change via the config file anyway.
-        let mut sddl_text = String::from("D:(A;;GRGW;;;WD)(A;;GRGW;;;AC)");
+        // GA (not GRGW): generic rights don't map cleanly for pipe
+        // clients. The SACL mandatory label lowers the pipe to Low
+        // integrity so the AppContainer (Low IL) widget can write to a
+        // pipe created by a Medium IL daemon — without it the connect
+        // times out instead of failing with access denied.
+        let mut sddl_text =
+            String::from("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;WD)(A;;GA;;;AC)");
         if let Some(sid) = widget_package_sid_string() {
-            sddl_text.push_str(&format!("(A;;GRGW;;;{sid})"));
+            crate::log!("pipe DACL includes widget package SID {sid}");
+            sddl_text.push_str(&format!("(A;;GA;;;{sid})"));
         } else {
             crate::log!("could not derive widget package SID; widget may not reach pipe");
         }
+        sddl_text.push_str("S:(ML;;NW;;;LW)");
         let sddl = wide(&sddl_text);
         let mut descriptor = PSECURITY_DESCRIPTOR::default();
         // SAFETY: sddl is a valid NUL-terminated wide string; descriptor
@@ -736,9 +748,11 @@ mod windows_pipe {
                 let _ = FlushFileBuffers(pipe);
             }
         }
-        // SAFETY: closing our own pipe instance after disconnecting.
+        // SAFETY: closing our own pipe instance. No DisconnectNamedPipe:
+        // it discards response data the client hasn't read yet, which
+        // surfaced in the widget as "Cannot access a closed pipe".
+        // CloseHandle after FlushFileBuffers delivers what's buffered.
         unsafe {
-            let _ = DisconnectNamedPipe(pipe);
             let _ = CloseHandle(pipe);
         }
     }
