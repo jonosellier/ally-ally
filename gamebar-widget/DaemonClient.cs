@@ -1,6 +1,7 @@
 using System;
 using System.Globalization;
 using System.IO;
+using System.Text;
 using System.IO.Pipes;
 using System.Threading.Tasks;
 using Windows.Data.Json;
@@ -114,12 +115,28 @@ namespace AllyAllyWidget
                     {
                         pipe.Connect(ConnectTimeoutMs);
 
-                        using (StreamWriter writer = new StreamWriter(pipe))
-                        using (StreamReader reader = new StreamReader(pipe))
+                        // Raw byte I/O: StreamWriter/Reader over the pipe
+                        // raced disposal and surfaced as
+                        // ObjectDisposedException ("closed pipe").
+                        byte[] request = Encoding.UTF8.GetBytes(requestJson + "\n");
+                        await pipe.WriteAsync(request, 0, request.Length)
+                            .ConfigureAwait(false);
+                        await pipe.FlushAsync().ConfigureAwait(false);
+
+                        byte[] buffer = new byte[8192];
+                        using (MemoryStream ms = new MemoryStream())
                         {
-                            writer.AutoFlush = true;
-                            await writer.WriteLineAsync(requestJson).ConfigureAwait(false);
-                            return await reader.ReadLineAsync().ConfigureAwait(false);
+                            int read;
+                            while ((read = await pipe.ReadAsync(buffer, 0, buffer.Length)
+                                .ConfigureAwait(false)) > 0)
+                            {
+                                ms.Write(buffer, 0, read);
+                                if (Array.IndexOf(buffer, (byte)'\n', 0, read) >= 0)
+                                {
+                                    break;
+                                }
+                            }
+                            return Encoding.UTF8.GetString(ms.ToArray()).Trim();
                         }
                     }
                 }).ConfigureAwait(false);

@@ -543,7 +543,7 @@ mod windows_pipe {
         FlushFileBuffers, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
     };
     use windows::Win32::System::Pipes::{
-        ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
+        ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE,
         PIPE_TYPE_BYTE, PIPE_WAIT,
     };
     use windows::core::PCWSTR;
@@ -748,9 +748,11 @@ mod windows_pipe {
                 let _ = FlushFileBuffers(pipe);
             }
         }
-        // SAFETY: closing our own pipe instance after disconnecting.
+        // SAFETY: closing our own pipe instance. No DisconnectNamedPipe:
+        // it discards response data the client hasn't read yet, which
+        // surfaced in the widget as "Cannot access a closed pipe".
+        // CloseHandle after FlushFileBuffers delivers what's buffered.
         unsafe {
-            let _ = DisconnectNamedPipe(pipe);
             let _ = CloseHandle(pipe);
         }
     }
