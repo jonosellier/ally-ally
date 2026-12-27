@@ -8,10 +8,35 @@ on:
 
 permissions:
   contents: write
+  actions: read
 
 jobs:
+  gate:
+    name: Prior CI check
+    runs-on: ubuntu-latest
+    outputs:
+      tests_passed: ${{ steps.prior.outputs.passed }}
+    steps:
+      - name: Check prior successful run for this commit
+        id: prior
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "$GITHUB_REF_TYPE" != "tag" ]; then
+            echo "passed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          prior=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yaml/runs?head_sha=$GITHUB_SHA&status=success" \
+            --jq "[.workflow_runs[] | select(.id != $GITHUB_RUN_ID)] | length")
+          if [ "$prior" -gt 0 ]; then
+            echo "passed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "passed=false" >> "$GITHUB_OUTPUT"
+          fi
+
   windows:
     name: Windows build + test
+    needs: gate
     runs-on: windows-latest
     env:
       RUSTC_WRAPPER: sccache
@@ -27,6 +52,7 @@ jobs:
       - name: sccache
         uses: mozilla-actions/sccache-action@v0.0.9
       - name: Test
+        if: needs.gate.outputs.tests_passed != 'true'
         run: cargo test
       - name: Build release
         run: cargo build --release
@@ -41,6 +67,7 @@ jobs:
 
   linux:
     name: Linux check + test (mock backend)
+    needs: gate
     runs-on: ubuntu-latest
     env:
       RUSTC_WRAPPER: sccache
@@ -59,9 +86,11 @@ jobs:
       - name: sccache
         uses: mozilla-actions/sccache-action@v0.0.9
       - name: Test
+        if: needs.gate.outputs.tests_passed != 'true'
         run: cargo test
   installer:
     name: Installer build + test
+    needs: gate
     runs-on: windows-latest
     env:
       RUSTC_WRAPPER: sccache
@@ -79,6 +108,7 @@ jobs:
       - name: sccache
         uses: mozilla-actions/sccache-action@v0.0.9
       - name: Test
+        if: needs.gate.outputs.tests_passed != 'true'
         working-directory: installer
         run: cargo test
       - name: Build release
