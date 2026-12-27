@@ -151,6 +151,10 @@ the full UI + daemon pair runs on any dev machine (`ally-ally.exe
   the UI is a polling client and the widget protocol is unchanged, so
   closing the UI (B / window close) cannot drop bindings or widget
   state. Only System → Quit stops the daemon.
+- **Startup preserves the current display mode.** The daemon does not apply
+  saved resolution or refresh settings during initial startup. Explicit
+  display edits still apply immediately, and configured modes are re-applied
+  after resume or power-source changes.
 - **Bindings are written to controller firmware**, exactly like G-Helper /
   Armoury Crate. They persist in the MCU until reboot/reconnect, which is
   why the daemon re-applies them. The paddles-as-buttons (M1/M2) are
