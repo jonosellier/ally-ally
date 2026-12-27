@@ -643,6 +643,7 @@ mod windows_pipe {
         // change via the config file anyway.
         let mut sddl_text = String::from("D:(A;;GRGW;;;WD)(A;;GRGW;;;AC)");
         if let Some(sid) = widget_package_sid_string() {
+            crate::log!("pipe DACL includes widget package SID {sid}");
             sddl_text.push_str(&format!("(A;;GRGW;;;{sid})"));
         } else {
             crate::log!("could not derive widget package SID; widget may not reach pipe");

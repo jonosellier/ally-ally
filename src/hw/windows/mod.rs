@@ -708,6 +708,15 @@ fn transport_candidates(report_len: usize) -> Vec<HidTransport> {
 /// every candidate with the wake report and keep the first interface +
 /// transport that accepts it, logging the enumeration either way.
 fn open_controller_device() -> Result<(hidapi::HidDevice, HidTransport)> {
+    open_device_for(&asus::wake_report())
+}
+
+/// Like open_controller_device, but probes candidates with `probe`
+/// instead of the wake report. Different report IDs live on different
+/// collections on the Ally X (config 0x5A accepted on usage 0x0076,
+/// RGB 0x5D rejected there with Incorrect function), so the interface
+/// that accepts one report may reject another.
+fn open_device_for(probe: &[u8]) -> Result<(hidapi::HidDevice, HidTransport)> {
     let api = hidapi::HidApi::new().context("initialising HID enumeration")?;
     let mut candidates: Vec<(i32, &hidapi::DeviceInfo)> = Vec::new();
     for info in api.device_list() {
@@ -744,7 +753,7 @@ fn open_controller_device() -> Result<(hidapi::HidDevice, HidTransport)> {
     }
     candidates.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
 
-    let wake = asus::wake_report();
+    let wake = probe;
     let mut last_error = String::new();
     for (score, info) in candidates {
         let device = match info.open_device(&api) {
@@ -773,11 +782,15 @@ fn open_controller_device() -> Result<(hidapi::HidDevice, HidTransport)> {
                         info.usage(),
                         info.interface_number()
                     );
+                    crate::log!(
+                        "HID probe report {:#04x} rejected: {last_error}",
+                        probe.first().copied().unwrap_or(0)
+                    );
                 }
             }
         }
     }
-    bail!("no HID interface accepted the wake report; last error: {last_error}")
+    bail!("no HID interface accepted report {:#04x}; last error: {last_error}", probe.first().copied().unwrap_or(0))
 }
 
 fn send_report_once(
@@ -1142,6 +1155,9 @@ pub struct WindowsHardware {
     atk: Atk,
     /// Cached controller HID handle + probed transport; reopened on error.
     hid: Option<(hidapi::HidDevice, HidTransport)>,
+    /// Separate cached handle for RGB (0x5D) reports, which may live on
+    /// a different HID collection than config reports.
+    hid_rgb: Option<(hidapi::HidDevice, HidTransport)>,
     system_info: SystemInfo,
 }
 
@@ -1168,6 +1184,7 @@ impl WindowsHardware {
         WindowsHardware {
             atk: Atk::new(),
             hid: None,
+            hid_rgb: None,
             system_info: SystemInfo {
                 model: AllyModel::from_model_string(&model_string),
                 model_string,
@@ -1466,9 +1483,25 @@ impl Hardware for WindowsHardware {
     }
 
     fn set_rgb(&mut self, rgb: &RgbSettings) -> Result<()> {
-        let mut reports = vec![asus::wake_report()];
-        reports.extend(asus::rgb_reports(rgb));
-        self.send_reports(&reports).context("applying stick RGB")
+        let reports = asus::rgb_reports(rgb);
+        if self.hid_rgb.is_none() {
+            // Probe collections with an actual RGB report: the config
+            // collection rejects 0x5D on the Ally X.
+            self.hid_rgb = Some(
+                open_device_for(&reports[0]).context("opening RGB HID interface")?,
+            );
+        }
+        let (device, transport) = self.hid_rgb.as_ref().expect("rgb hid just opened");
+        for (i, report) in reports.iter().enumerate() {
+            if i > 0 {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if let Err(e) = send_report_once(device, *transport, report) {
+                self.hid_rgb = None;
+                return Err(e).context("applying stick RGB");
+            }
+        }
+        Ok(())
     }
 
     fn asus_services(&mut self) -> Result<Vec<ServiceState>> {
