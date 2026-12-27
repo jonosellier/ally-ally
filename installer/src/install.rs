@@ -84,11 +84,19 @@ fn stop_processes_script(install_dir: &Path) -> String {
         .map(|p| format!("'{}'", p.display().to_string().replace('\'', "''")))
         .collect::<Vec<_>>()
         .join(", ");
+    // NOTE: Get-Process with no match sets PowerShell's exit code to 1
+    // even with -ErrorAction SilentlyContinue, so the script must end
+    // with an explicit exit code based on whether anything is *still*
+    // running after the stop attempt — never on Get-Process itself.
     format!(
         "$paths = @({paths}); \
          $p = Get-Process -Name ally-ally, ally-ally-daemon -ErrorAction SilentlyContinue | \
          Where-Object {{ $paths -contains $_.Path }}; \
-         if ($p) {{ $p | Stop-Process -Force; Start-Sleep -Milliseconds 500 }}"
+         if ($p) {{ $p | Stop-Process -Force -ErrorAction SilentlyContinue; \
+         Start-Sleep -Milliseconds 500 }}; \
+         $still = Get-Process -Name ally-ally, ally-ally-daemon -ErrorAction SilentlyContinue | \
+         Where-Object {{ $paths -contains $_.Path }}; \
+         if ($still) {{ exit 1 }}; exit 0"
     )
 }
 
@@ -322,7 +330,7 @@ fn stop_running_apps(install_dir: &Path) -> Result<()> {
     // install dir. PowerShell is the pragmatic way to match by path
     // without a process-enumeration dance.
     let script = stop_processes_script(install_dir);
-    let status = std::process::Command::new("powershell.exe")
+    let output = std::process::Command::new("powershell.exe")
         .args([
             "-NoProfile",
             "-ExecutionPolicy",
@@ -330,9 +338,14 @@ fn stop_running_apps(install_dir: &Path) -> Result<()> {
             "-Command",
             &script,
         ])
-        .status()
+        .output()
         .context("checking for a running ally-ally UI or daemon")?;
-    if !status.success() {
+    if !output.status.success() {
+        crate::log!(
+            "stop-running-apps script failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
         bail!(
             "Could not stop the running ally-ally. Quit it (System page → Quit, \
              which stops both the UI and the daemon) and run the installer again."
@@ -896,6 +909,9 @@ mod tests {
         }
         assert!(script.contains("$paths -contains $_.Path"), "{script}");
         assert!(script.contains("Stop-Process -Force"), "{script}");
+        // No-match Get-Process must not fail the install: explicit
+        // exit 0 when nothing is still running.
+        assert!(script.trim_end().ends_with("exit 0"), "{script}");
     }
 
     #[test]
