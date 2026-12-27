@@ -195,6 +195,7 @@ enum RowId {
     RgbColour2,
     RgbSpeed,
     // Updates
+    SelfUpdate,
     CheckUpdates,
     UpdatesSummary,
     UpdateRow(usize),
@@ -344,6 +345,15 @@ fn colour_name(rgb_value: [u8; 3]) -> String {
 // Updates state
 // ---------------------------------------------------------------------------
 
+enum SelfUpdateState {
+    Idle,
+    Checking,
+    UpToDate,
+    Available(String),
+    Downloading(String),
+    Error(String),
+}
+
 enum UpdatesState {
     NotChecked,
     Checking,
@@ -487,6 +497,7 @@ struct AllyApp {
     services: Vec<ServiceState>,
     services_error: Option<String>,
     updates: UpdatesState,
+    self_update: SelfUpdateState,
 
     /// Which binding layer the Controller page is editing.
     secondary_layer: bool,
@@ -530,6 +541,7 @@ impl AllyApp {
             services: Vec::new(),
             services_error: None,
             updates: UpdatesState::NotChecked,
+            self_update: SelfUpdateState::Idle,
             secondary_layer: false,
             clock: clock_now(),
             _tasks: Vec::new(),
@@ -1114,6 +1126,11 @@ impl AllyApp {
             }
 
             // -- Updates --------------------------------------------------------
+            RowId::SelfUpdate => {
+                if adjust == Adjust::Confirm {
+                    self.start_self_update(cx);
+                }
+            }
             RowId::CheckUpdates => {
                 if adjust == Adjust::Confirm {
                     self.start_update_check(cx);
@@ -1367,6 +1384,80 @@ impl AllyApp {
     }
 
     // -- updates -------------------------------------------------------------
+
+
+    fn start_self_update(&mut self, cx: &mut Context<Self>) {
+        match &self.self_update {
+            SelfUpdateState::Checking | SelfUpdateState::Downloading(_) => return,
+            SelfUpdateState::Available(version) => {
+                let version = version.clone();
+                self.self_update = SelfUpdateState::Downloading(version.clone());
+                let (tx, rx) = flume::bounded::<Result<(), String>>(1);
+                std::thread::spawn(move || {
+                    let result = crate::self_update::download_and_launch_installer(&version)
+                        .map(|_| ())
+                        .map_err(|e| format!("{e:#}"));
+                    let _ = tx.send(result);
+                });
+                let task = cx.spawn(async move |this, cx| {
+                    let result = rx.recv_async().await;
+                    let _ = this.update(cx, |this, cx| {
+                        match result {
+                            Ok(Ok(())) => {
+                                this.toast("Installer launched — ally-ally will restart");
+                                // Installer stops daemon + UI and relaunches.
+                                cx.quit();
+                            }
+                            Ok(Err(e)) => {
+                                this.self_update = SelfUpdateState::Error(e.clone());
+                                this.toast(format!("Self-update failed: {e}"));
+                            }
+                            Err(_) => {
+                                this.self_update =
+                                    SelfUpdateState::Error("download thread died".into());
+                            }
+                        }
+                        cx.notify();
+                    });
+                });
+                self._tasks.push(task);
+            }
+            _ => {
+                self.self_update = SelfUpdateState::Checking;
+                let (tx, rx) = flume::bounded::<Result<Option<String>, String>>(1);
+                std::thread::spawn(move || {
+                    let _ = tx.send(
+                        crate::self_update::check_latest().map_err(|e| format!("{e:#}")),
+                    );
+                });
+                let task = cx.spawn(async move |this, cx| {
+                    let result = rx.recv_async().await;
+                    let _ = this.update(cx, |this, cx| {
+                        match result {
+                            Ok(Ok(Some(version))) => {
+                                this.toast(format!("ally-ally v{version} available"));
+                                this.self_update = SelfUpdateState::Available(version);
+                            }
+                            Ok(Ok(None)) => {
+                                this.self_update = SelfUpdateState::UpToDate;
+                                this.toast("ally-ally is up to date");
+                            }
+                            Ok(Err(e)) => {
+                                this.self_update = SelfUpdateState::Error(e.clone());
+                                this.toast(format!("Update check failed: {e}"));
+                            }
+                            Err(_) => {
+                                this.self_update =
+                                    SelfUpdateState::Error("check thread died".into());
+                            }
+                        }
+                        cx.notify();
+                    });
+                });
+                self._tasks.push(task);
+            }
+        }
+    }
 
     fn start_update_check(&mut self, cx: &mut Context<Self>) {
         if matches!(self.updates, UpdatesState::Checking) {
@@ -1925,7 +2016,29 @@ fn lighting_rows(settings: &Settings) -> Vec<Row> {
 
 fn updates_rows(app: &AllyApp) -> Vec<Row> {
     let checking = matches!(app.updates, UpdatesState::Checking);
-    let mut rows = vec![Row::new(
+    let (self_label, self_action) = match &app.self_update {
+        SelfUpdateState::Idle => (
+            format!("ally-ally v{}", crate::self_update::CURRENT_VERSION),
+            "Check for app update".to_string(),
+        ),
+        SelfUpdateState::Checking => ("Checking GitHub…".into(), "Checking…".into()),
+        SelfUpdateState::UpToDate => (
+            format!("ally-ally v{} is the latest", crate::self_update::CURRENT_VERSION),
+            "Check again".into(),
+        ),
+        SelfUpdateState::Available(v) => {
+            (format!("ally-ally v{v} available"), format!("Update to v{v}"))
+        }
+        SelfUpdateState::Downloading(v) => {
+            (format!("Downloading installer v{v}…"), "Downloading…".into())
+        }
+        SelfUpdateState::Error(e) => (format!("Update failed: {e}"), "Retry".into()),
+    };
+    let mut rows = vec![
+        Row::new(RowId::SelfUpdate, self_label, Control::Action(self_action))
+            .section("ally-ally")
+            .hint("Downloads the new installer, verifies its checksum, and runs it. The installer deletes itself afterwards."),
+        Row::new(
         RowId::CheckUpdates,
         "Check for updates",
         Control::Action(if checking {

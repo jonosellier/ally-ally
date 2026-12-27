@@ -17,6 +17,7 @@ flume = "0.11"
 # Blocking HTTP for the ASUS update API, run on a background thread.
 # proxy-from-env + native-certs: update checks work behind proxies that
 # terminate TLS with an OS-trusted CA, not just on open networks.
+sha2 = "0.10"
 ureq = { version = "2", features = ["json", "proxy-from-env", "native-certs"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 

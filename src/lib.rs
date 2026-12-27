@@ -24,6 +24,7 @@ pub mod ipc;
 pub mod log;
 #[cfg_attr(not(windows), allow(dead_code))]
 pub mod model;
+pub mod self_update;
 pub mod single_instance;
 pub mod ui;
 pub mod updates;
