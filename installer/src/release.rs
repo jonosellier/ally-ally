@@ -26,7 +26,7 @@ use std::path::PathBuf;
 
 /// Pinned release this installer installs. Bump with each release and
 /// rebuild the installer; never silently install "latest".
-pub const VERSION: &str = "0.0.6";
+pub const VERSION: &str = "0.0.7";
 
 pub const APP_ZIP: &str = "ally-ally-win-x64.zip";
 pub const WIDGET_ZIP: &str = "ally-ally-gamebar-widget.zip";
