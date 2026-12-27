@@ -121,7 +121,7 @@ pub fn run() {
                     }
                 }
                 crate::log!("applying persisted settings");
-                warnings.extend(app_state::apply_all(&shared.hw, &s));
+                warnings.extend(app_state::apply_all_at_startup(&shared.hw, &s));
                 crate::log!("settings applied ({} warnings)", warnings.len());
                 for w in warnings {
                     crate::log!("startup warning: {w}");

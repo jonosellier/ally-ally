@@ -129,6 +129,20 @@ pub fn apply_kind(
 /// warnings for the parts that failed; one failure doesn't stop the rest
 /// (e.g. ATKACPI missing shouldn't block controller bindings).
 pub fn apply_all(hw: &Arc<Mutex<dyn Hardware>>, settings: &Settings) -> Vec<String> {
+    apply_all_inner(hw, settings, true)
+}
+
+/// Apply startup settings without overriding the display mode selected in
+/// Windows. Display changes remain available through explicit UI edits.
+pub fn apply_all_at_startup(hw: &Arc<Mutex<dyn Hardware>>, settings: &Settings) -> Vec<String> {
+    apply_all_inner(hw, settings, false)
+}
+
+fn apply_all_inner(
+    hw: &Arc<Mutex<dyn Hardware>>,
+    settings: &Settings,
+    apply_display: bool,
+) -> Vec<String> {
     let mut warnings = Vec::new();
     let profile = settings.profile(settings.active_mode);
     let effective = effective_controller_mode(hw, settings);
@@ -159,27 +173,29 @@ pub fn apply_all(hw: &Arc<Mutex<dyn Hardware>>, settings: &Settings) -> Vec<Stri
     );
     step!("Controller", hw.apply_controller(settings, effective));
     step!("RGB", hw.set_rgb(&settings.rgb));
-    // Display: only touch it if it differs, to avoid a mode-set flicker on
-    // every startup/resume.
-    match hw.display_info() {
-        Ok(info) => {
-            let on_ac = hw.sensors().map(|s| s.on_ac).unwrap_or(true);
-            let target_hz = settings
-                .refresh
-                .target_hz(on_ac)
-                .min(info.max_refresh_hz.max(60));
-            let (w, h) = settings.resolution.size();
-            if info.width != w || info.height != h {
-                if let Err(e) = hw.set_resolution(w, h, target_hz) {
-                    warnings.push(format!("Resolution: {e:#}"));
-                }
-            } else if info.refresh_hz != target_hz {
-                if let Err(e) = hw.set_refresh_hz(target_hz) {
-                    warnings.push(format!("Refresh rate: {e:#}"));
+    if apply_display {
+        // Reapply the configured mode after resume or a power change, but
+        // avoid mode-set flicker when it already matches.
+        match hw.display_info() {
+            Ok(info) => {
+                let on_ac = hw.sensors().map(|s| s.on_ac).unwrap_or(true);
+                let target_hz = settings
+                    .refresh
+                    .target_hz(on_ac)
+                    .min(info.max_refresh_hz.max(60));
+                let (w, h) = settings.resolution.size();
+                if info.width != w || info.height != h {
+                    if let Err(e) = hw.set_resolution(w, h, target_hz) {
+                        warnings.push(format!("Resolution: {e:#}"));
+                    }
+                } else if info.refresh_hz != target_hz {
+                    if let Err(e) = hw.set_refresh_hz(target_hz) {
+                        warnings.push(format!("Refresh rate: {e:#}"));
+                    }
                 }
             }
+            Err(e) => warnings.push(format!("Display: {e:#}")),
         }
-        Err(e) => warnings.push(format!("Display: {e:#}")),
     }
     warnings
 }
@@ -189,4 +205,44 @@ pub fn save_settings(settings: &Settings) -> Option<String> {
     crate::config::save(settings)
         .err()
         .map(|e| format!("Saving config: {e:#}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hw::mock::MockHardware;
+    use crate::model::{RefreshMode, Resolution};
+
+    fn mock_hardware() -> Arc<Mutex<dyn Hardware>> {
+        Arc::new(Mutex::new(MockHardware::new()))
+    }
+
+    #[test]
+    fn startup_does_not_override_display_settings() {
+        let hw = mock_hardware();
+        let original = hw.lock().unwrap().display_info().unwrap();
+        let mut settings = Settings::default();
+        settings.refresh = RefreshMode::Hz60;
+        settings.resolution = Resolution::P900;
+
+        apply_all_at_startup(&hw, &settings);
+
+        assert_eq!(hw.lock().unwrap().display_info().unwrap(), original);
+    }
+
+    #[test]
+    fn reapply_still_applies_display_settings() {
+        let hw = mock_hardware();
+        let mut settings = Settings::default();
+        settings.refresh = RefreshMode::Hz60;
+        settings.resolution = Resolution::P900;
+
+        apply_all(&hw, &settings);
+
+        let display = hw.lock().unwrap().display_info().unwrap();
+        assert_eq!(
+            (display.width, display.height, display.refresh_hz),
+            (1600, 900, 60)
+        );
+    }
 }
