@@ -29,6 +29,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: ally-ally-windows-x64
+          retention-days: 7
           path: |
             target/release/ally-ally.exe
             target/release/ally-ally-daemon.exe
@@ -73,6 +74,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: ally-ally-installer-windows-x64
+          retention-days: 7
           path: installer/target/release/ally-ally-installer.exe
 
   gamebar-widget:
@@ -158,6 +160,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: ally-ally-gamebar-widget
+          retention-days: 7
           path: gamebar-widget-artifact
 
   release:
