@@ -641,13 +641,20 @@ mod windows_pipe {
         // package SID may read/write. Local-only pipe; the protocol only
         // exposes ally-ally's own settings, which any local user could
         // change via the config file anyway.
-        let mut sddl_text = String::from("D:(A;;GRGW;;;WD)(A;;GRGW;;;AC)");
+        // GA (not GRGW): generic rights don't map cleanly for pipe
+        // clients. The SACL mandatory label lowers the pipe to Low
+        // integrity so the AppContainer (Low IL) widget can write to a
+        // pipe created by a Medium IL daemon — without it the connect
+        // times out instead of failing with access denied.
+        let mut sddl_text =
+            String::from("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;WD)(A;;GA;;;AC)");
         if let Some(sid) = widget_package_sid_string() {
             crate::log!("pipe DACL includes widget package SID {sid}");
-            sddl_text.push_str(&format!("(A;;GRGW;;;{sid})"));
+            sddl_text.push_str(&format!("(A;;GA;;;{sid})"));
         } else {
             crate::log!("could not derive widget package SID; widget may not reach pipe");
         }
+        sddl_text.push_str("S:(ML;;NW;;;LW)");
         let sddl = wide(&sddl_text);
         let mut descriptor = PSECURITY_DESCRIPTOR::default();
         // SAFETY: sddl is a valid NUL-terminated wide string; descriptor
