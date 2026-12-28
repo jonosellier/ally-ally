@@ -100,7 +100,7 @@ There is no single ASUS API. Four transports, all owned by the daemon
 |---|---|---|
 | Perf mode, TDP (SPL/sPPT/fPPT), fan curves, battery limit, APU VRAM, temps/fans | ASUS ATKACPI driver (`\\.\ATKACPI`, IOCTL `0x0022240C`, DEVS/DSTS) | `asus.rs` constants/builders, `hw/windows.rs` |
 | Controller mode, button bindings (primary + paddle-secondary), deadzones, vibration, turbo, stick-ring RGB, OEM button events | USB HID feature/input reports to the controller MCU (VID `0x0B05`, PID `0x1ABE` Ally / `0x1B4C` Ally X, reports `0x5A`/`0x5D`) | `asus.rs` report builders, `hw/windows.rs` |
-| Refresh rate, resolution | Win32 display APIs (`EnumDisplaySettingsEx`/`ChangeDisplaySettingsEx`) | `hw/windows.rs` |
+| Refresh rate, resolution | Win32 display APIs (`EnumDisplaySettingsEx`/`ChangeDisplaySettingsEx`); selectors use the enumerated mode list | `hw/windows.rs` |
 | Driver/BIOS update catalogue | ASUS public support API (`rog.asus.com/support/webapi`) + local driver inventory (SetupAPI) | `updates.rs`, `hw/windows.rs` |
 
 Armoury Crate is not required, but the **ASUS System Control Interface
@@ -154,7 +154,9 @@ the full UI + daemon pair runs on any dev machine (`ally-ally.exe
 - **Startup preserves the current display mode.** The daemon does not apply
   saved resolution or refresh settings during initial startup. Explicit
   display edits still apply immediately, and configured modes are re-applied
-  after resume or power-source changes.
+  after resume or power-source changes. The selectors start from the active
+  Windows mode and offer only enumerated resolutions and refresh rates, plus
+  the Auto refresh policy.
 - **Bindings are written to controller firmware**, exactly like G-Helper /
   Armoury Crate. They persist in the MCU until reboot/reconnect, which is
   why the daemon re-applies them. The paddles-as-buttons (M1/M2) are

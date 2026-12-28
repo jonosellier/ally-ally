@@ -3,7 +3,7 @@
 
 use crate::hw::Hardware;
 use crate::ipc::ApplyKind;
-use crate::model::{ControllerMode, Settings};
+use crate::model::{ControllerMode, RefreshMode, Resolution, Settings};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
@@ -65,6 +65,23 @@ pub fn effective_controller_mode(
     }
 }
 
+/// Seed the display selectors from the mode Windows is currently using.
+/// Auto remains a policy choice; an explicit rate follows the active mode.
+pub fn initialize_display_selection(
+    hw: &Arc<Mutex<dyn Hardware>>,
+    settings: &mut Settings,
+) -> anyhow::Result<()> {
+    let display = hw
+        .lock()
+        .map_err(|_| anyhow::anyhow!("hardware lock poisoned"))?
+        .display_info()?;
+    settings.resolution = Resolution::from_size(display.width, display.height);
+    if settings.refresh != RefreshMode::Auto {
+        settings.refresh = RefreshMode::from_hz(display.refresh_hz);
+    }
+    Ok(())
+}
+
 /// Apply one aspect of `settings` after an edit, mirroring what the UI's
 /// per-row apply used to do in-process. Returns warning strings.
 pub fn apply_kind(
@@ -102,12 +119,18 @@ pub fn apply_kind(
         ApplyKind::BatteryLimit => hw.set_battery_limit(settings.battery_limit),
         ApplyKind::Refresh | ApplyKind::Resolution => {
             let on_ac = hw.sensors().map(|s| s.on_ac).unwrap_or(true);
-            let target_hz = settings.refresh.target_hz(on_ac);
-            if apply == ApplyKind::Resolution {
-                let (w, h) = settings.resolution.size();
-                hw.set_resolution(w, h, target_hz)
-            } else {
-                hw.set_refresh_hz(target_hz)
+            let requested_hz = settings.refresh.target_hz(on_ac);
+            match hw.display_info() {
+                Ok(display) => {
+                    let target_hz = display.best_refresh_rate(settings.resolution, requested_hz);
+                    if apply == ApplyKind::Resolution {
+                        let (w, h) = settings.resolution.size();
+                        hw.set_resolution(w, h, target_hz)
+                    } else {
+                        hw.set_refresh_hz(target_hz)
+                    }
+                }
+                Err(e) => Err(e),
             }
         }
     };
@@ -179,10 +202,8 @@ fn apply_all_inner(
         match hw.display_info() {
             Ok(info) => {
                 let on_ac = hw.sensors().map(|s| s.on_ac).unwrap_or(true);
-                let target_hz = settings
-                    .refresh
-                    .target_hz(on_ac)
-                    .min(info.max_refresh_hz.max(60));
+                let requested_hz = settings.refresh.target_hz(on_ac);
+                let target_hz = info.best_refresh_rate(settings.resolution, requested_hz);
                 let (w, h) = settings.resolution.size();
                 if info.width != w || info.height != h {
                     if let Err(e) = hw.set_resolution(w, h, target_hz) {
@@ -244,5 +265,30 @@ mod tests {
             (display.width, display.height, display.refresh_hz),
             (1600, 900, 60)
         );
+    }
+
+    #[test]
+    fn display_selection_starts_at_live_mode_and_preserves_auto() {
+        let hw = mock_hardware();
+        let mut settings = Settings::default();
+        settings.resolution = Resolution::P900;
+
+        initialize_display_selection(&hw, &mut settings).unwrap();
+
+        assert_eq!(settings.resolution, Resolution::Native1080p);
+        assert_eq!(settings.refresh, RefreshMode::Auto);
+    }
+
+    #[test]
+    fn explicit_refresh_selection_tracks_live_mode_at_startup() {
+        let hw = mock_hardware();
+        let mut settings = Settings::default();
+        settings.resolution = Resolution::P900;
+        settings.refresh = RefreshMode::Hz60;
+
+        initialize_display_selection(&hw, &mut settings).unwrap();
+
+        assert_eq!(settings.resolution, Resolution::Native1080p);
+        assert_eq!(settings.refresh, RefreshMode::Hz120);
     }
 }

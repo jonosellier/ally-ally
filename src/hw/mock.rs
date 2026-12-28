@@ -5,8 +5,8 @@
 use super::{Hardware, ServiceState};
 use crate::asus::OemEvent;
 use crate::model::{
-    AllyModel, ControllerMode, DisplayInfo, ModeProfile, PerfMode, RgbSettings, Sensors, Settings,
-    SystemInfo,
+    AllyModel, ControllerMode, DisplayInfo, DisplayMode, ModeProfile, PerfMode, RgbSettings,
+    Sensors, Settings, SystemInfo,
 };
 use crate::updates::InstalledDriver;
 use anyhow::Result;
@@ -34,6 +34,13 @@ impl MockHardware {
             autostart: false,
             tick: 0,
         }
+    }
+
+    fn supports_mode(&self, width: u32, height: u32, hz: u32) -> bool {
+        [(1920, 1080), (1600, 900), (1280, 720)]
+            .iter()
+            .any(|size| *size == (width, height))
+            && [60, 120].contains(&hz)
     }
 }
 
@@ -96,15 +103,40 @@ impl Hardware for MockHardware {
             height: self.resolution.1,
             refresh_hz: self.refresh_hz,
             max_refresh_hz: 120,
+            modes: [1920, 1600, 1280]
+                .into_iter()
+                .flat_map(|width| {
+                    let height = match width {
+                        1920 => 1080,
+                        1600 => 900,
+                        _ => 720,
+                    };
+                    [60, 120].map(move |refresh_hz| DisplayMode {
+                        width,
+                        height,
+                        refresh_hz,
+                    })
+                })
+                .collect(),
         })
     }
 
     fn set_refresh_hz(&mut self, hz: u32) -> Result<()> {
+        if !self.supports_mode(self.resolution.0, self.resolution.1, hz) {
+            anyhow::bail!(
+                "{hz} Hz is not available at {}x{}",
+                self.resolution.0,
+                self.resolution.1
+            );
+        }
         self.refresh_hz = hz;
         Ok(())
     }
 
     fn set_resolution(&mut self, width: u32, height: u32, hz: u32) -> Result<()> {
+        if !self.supports_mode(width, height, hz) {
+            anyhow::bail!("{width}x{height} @ {hz} Hz is not available");
+        }
         self.resolution = (width, height);
         self.refresh_hz = hz;
         Ok(())

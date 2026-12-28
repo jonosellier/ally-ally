@@ -15,8 +15,8 @@ pub use poller::spawn_xinput_poller;
 use super::{Hardware, ServiceState};
 use crate::asus::{self, OemEvent};
 use crate::model::{
-    AllyModel, ControllerMode, DisplayInfo, ModeProfile, PerfMode, RgbSettings, Sensors, Settings,
-    SystemInfo, WindowsPowerMode,
+    AllyModel, ControllerMode, DisplayInfo, DisplayMode, ModeProfile, PerfMode, RgbSettings,
+    Sensors, Settings, SystemInfo, WindowsPowerMode,
 };
 use crate::updates::InstalledDriver;
 use anyhow::{Context, Result, anyhow, bail};
@@ -790,7 +790,10 @@ fn open_device_for(probe: &[u8]) -> Result<(hidapi::HidDevice, HidTransport)> {
             }
         }
     }
-    bail!("no HID interface accepted report {:#04x}; last error: {last_error}", probe.first().copied().unwrap_or(0))
+    bail!(
+        "no HID interface accepted report {:#04x}; last error: {last_error}",
+        probe.first().copied().unwrap_or(0)
+    )
 }
 
 fn send_report_once(
@@ -1368,8 +1371,27 @@ impl Hardware for WindowsHardware {
         let name = primary_display_name()?;
         let current = current_mode(&name)?;
         let modes = enumerated_modes(&name);
-        let max_refresh_hz = available_hz(&modes, current.dmPelsWidth, current.dmPelsHeight)
-            .into_iter()
+        let mut available_modes: Vec<_> = modes
+            .iter()
+            .filter(|mode| mode.dmBitsPerPel == current.dmBitsPerPel)
+            .map(|mode| DisplayMode {
+                width: mode.dmPelsWidth,
+                height: mode.dmPelsHeight,
+                refresh_hz: mode.dmDisplayFrequency,
+            })
+            .collect();
+        available_modes.push(DisplayMode {
+            width: current.dmPelsWidth,
+            height: current.dmPelsHeight,
+            refresh_hz: current.dmDisplayFrequency,
+        });
+        available_modes.sort_unstable();
+        available_modes.dedup();
+
+        let max_refresh_hz = available_modes
+            .iter()
+            .filter(|mode| mode.width == current.dmPelsWidth && mode.height == current.dmPelsHeight)
+            .map(|mode| mode.refresh_hz)
             .max()
             .unwrap_or(current.dmDisplayFrequency);
         Ok(DisplayInfo {
@@ -1377,6 +1399,7 @@ impl Hardware for WindowsHardware {
             height: current.dmPelsHeight,
             refresh_hz: current.dmDisplayFrequency,
             max_refresh_hz,
+            modes: available_modes,
         })
     }
 
@@ -1487,9 +1510,7 @@ impl Hardware for WindowsHardware {
         if self.hid_rgb.is_none() {
             // Probe collections with an actual RGB report: the config
             // collection rejects 0x5D on the Ally X.
-            self.hid_rgb = Some(
-                open_device_for(&reports[0]).context("opening RGB HID interface")?,
-            );
+            self.hid_rgb = Some(open_device_for(&reports[0]).context("opening RGB HID interface")?);
         }
         let (device, transport) = self.hid_rgb.as_ref().expect("rgb hid just opened");
         for (i, report) in reports.iter().enumerate() {

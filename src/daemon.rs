@@ -76,6 +76,9 @@ pub fn run() {
     if !crate::config::config_path().exists() {
         settings = crate::model::Settings::for_model(&info.model);
     }
+    if let Err(e) = app_state::initialize_display_selection(&hw, &mut settings) {
+        crate::log!("reading current display selection: {e:#}");
+    }
     let settings = Arc::new(Mutex::new(settings));
 
     if args.iter().any(|a| a == "--check-updates") {

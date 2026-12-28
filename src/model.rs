@@ -4,7 +4,7 @@
 //! as we know it.
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::str::FromStr;
 
@@ -899,15 +899,25 @@ pub enum RefreshMode {
     Auto,
     Hz60,
     Hz120,
+    Hz(u32),
 }
 
 impl RefreshMode {
     pub const ALL: [RefreshMode; 3] = [RefreshMode::Auto, RefreshMode::Hz60, RefreshMode::Hz120];
-    pub fn label(&self) -> &'static str {
+    pub fn from_hz(hz: u32) -> Self {
+        match hz {
+            60 => RefreshMode::Hz60,
+            120 => RefreshMode::Hz120,
+            _ => RefreshMode::Hz(hz),
+        }
+    }
+
+    pub fn label(&self) -> String {
         match self {
-            RefreshMode::Auto => "Auto (AC 120 / battery 60)",
-            RefreshMode::Hz60 => "60 Hz",
-            RefreshMode::Hz120 => "120 Hz",
+            RefreshMode::Auto => "Auto (AC 120 / battery 60)".into(),
+            RefreshMode::Hz60 => "60 Hz".into(),
+            RefreshMode::Hz120 => "120 Hz".into(),
+            RefreshMode::Hz(hz) => format!("{hz} Hz"),
         }
     }
     pub fn target_hz(&self, on_ac: bool) -> u32 {
@@ -921,6 +931,7 @@ impl RefreshMode {
             }
             RefreshMode::Hz60 => 60,
             RefreshMode::Hz120 => 120,
+            RefreshMode::Hz(hz) => *hz,
         }
     }
 }
@@ -930,15 +941,26 @@ pub enum Resolution {
     Native1080p,
     P900,
     P720,
+    Custom { width: u32, height: u32 },
 }
 
 impl Resolution {
     pub const ALL: [Resolution; 3] = [Resolution::Native1080p, Resolution::P900, Resolution::P720];
-    pub fn label(&self) -> &'static str {
+    pub fn from_size(width: u32, height: u32) -> Self {
+        match (width, height) {
+            (1920, 1080) => Resolution::Native1080p,
+            (1600, 900) => Resolution::P900,
+            (1280, 720) => Resolution::P720,
+            _ => Resolution::Custom { width, height },
+        }
+    }
+
+    pub fn label(&self) -> String {
         match self {
-            Resolution::Native1080p => "1920 × 1080",
-            Resolution::P900 => "1600 × 900",
-            Resolution::P720 => "1280 × 720",
+            Resolution::Native1080p => "1920 × 1080".into(),
+            Resolution::P900 => "1600 × 900".into(),
+            Resolution::P720 => "1280 × 720".into(),
+            Resolution::Custom { width, height } => format!("{width} × {height}"),
         }
     }
     pub fn size(&self) -> (u32, u32) {
@@ -946,6 +968,7 @@ impl Resolution {
             Resolution::Native1080p => (1920, 1080),
             Resolution::P900 => (1600, 900),
             Resolution::P720 => (1280, 720),
+            Resolution::Custom { width, height } => (*width, *height),
         }
     }
 }
@@ -1080,12 +1103,76 @@ pub struct SystemInfo {
     pub cpu_name: String,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct DisplayMode {
+    pub width: u32,
+    pub height: u32,
+    pub refresh_hz: u32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DisplayInfo {
     pub width: u32,
     pub height: u32,
     pub refresh_hz: u32,
     pub max_refresh_hz: u32,
+    #[serde(default)]
+    pub modes: Vec<DisplayMode>,
+}
+
+impl DisplayInfo {
+    pub fn available_resolutions(&self) -> Vec<Resolution> {
+        let mut sizes: BTreeSet<_> = self
+            .modes
+            .iter()
+            .map(|mode| (mode.width, mode.height))
+            .collect();
+        sizes.insert((self.width, self.height));
+
+        let mut resolutions: Vec<_> = sizes
+            .into_iter()
+            .map(|(width, height)| Resolution::from_size(width, height))
+            .collect();
+        resolutions.sort_by_key(|resolution| std::cmp::Reverse(resolution.size()));
+        resolutions
+    }
+
+    pub fn refresh_rates_for(&self, resolution: Resolution) -> Vec<u32> {
+        let (width, height) = resolution.size();
+        let mut rates: BTreeSet<_> = self
+            .modes
+            .iter()
+            .filter(|mode| mode.width == width && mode.height == height)
+            .map(|mode| mode.refresh_hz)
+            .collect();
+        if (self.width, self.height) == (width, height) {
+            rates.insert(self.refresh_hz);
+        }
+        rates.into_iter().collect()
+    }
+
+    pub fn refresh_modes_for(&self, resolution: Resolution) -> Vec<RefreshMode> {
+        std::iter::once(RefreshMode::Auto)
+            .chain(
+                self.refresh_rates_for(resolution)
+                    .into_iter()
+                    .map(RefreshMode::from_hz),
+            )
+            .collect()
+    }
+
+    pub fn best_refresh_rate(&self, resolution: Resolution, requested_hz: u32) -> u32 {
+        let rates = self.refresh_rates_for(resolution);
+        if rates.contains(&requested_hz) || rates.is_empty() {
+            return requested_hz;
+        }
+        rates
+            .iter()
+            .copied()
+            .filter(|rate| *rate <= requested_hz)
+            .max()
+            .unwrap_or(rates[0])
+    }
 }
 
 #[cfg(test)]
@@ -1126,6 +1213,11 @@ mod tests {
     #[test]
     fn settings_json_round_trip() {
         let mut s = Settings::for_model(&AllyModel::AllyX);
+        s.refresh = RefreshMode::Hz(90);
+        s.resolution = Resolution::Custom {
+            width: 2560,
+            height: 1600,
+        };
         s.bindings
             .set(ControlId::M1, false, Binding::Keyboard("F17".into()));
         s.oem_actions.insert(
@@ -1135,6 +1227,65 @@ mod tests {
         let json = serde_json::to_string(&s).unwrap();
         let back: Settings = serde_json::from_str(&json).unwrap();
         assert_eq!(s, back);
+    }
+
+    #[test]
+    fn display_choices_use_enumerated_modes_and_include_current_mode() {
+        let display = DisplayInfo {
+            width: 2560,
+            height: 1600,
+            refresh_hz: 90,
+            max_refresh_hz: 120,
+            modes: vec![
+                DisplayMode {
+                    width: 1920,
+                    height: 1080,
+                    refresh_hz: 60,
+                },
+                DisplayMode {
+                    width: 1920,
+                    height: 1080,
+                    refresh_hz: 120,
+                },
+                DisplayMode {
+                    width: 1920,
+                    height: 1080,
+                    refresh_hz: 120,
+                },
+            ],
+        };
+
+        assert_eq!(
+            display.available_resolutions(),
+            vec![
+                Resolution::Custom {
+                    width: 2560,
+                    height: 1600
+                },
+                Resolution::Native1080p
+            ]
+        );
+        assert_eq!(
+            display.refresh_modes_for(Resolution::Native1080p),
+            vec![RefreshMode::Auto, RefreshMode::Hz60, RefreshMode::Hz120]
+        );
+        assert_eq!(
+            display.refresh_modes_for(Resolution::from_size(2560, 1600)),
+            vec![RefreshMode::Auto, RefreshMode::Hz(90)]
+        );
+        assert_eq!(display.best_refresh_rate(Resolution::Native1080p, 90), 60);
+    }
+
+    #[test]
+    fn legacy_display_settings_remain_deserializable() {
+        assert_eq!(
+            serde_json::from_str::<RefreshMode>("\"Hz120\"").unwrap(),
+            RefreshMode::Hz120
+        );
+        assert_eq!(
+            serde_json::from_str::<Resolution>("\"Native1080p\"").unwrap(),
+            Resolution::Native1080p
+        );
     }
 
     #[test]

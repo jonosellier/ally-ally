@@ -17,7 +17,7 @@ use crate::input::{NavButton, NavEvent};
 use crate::ipc::{ApplyKind as Apply, FullState, HwAction};
 use crate::model::{
     Binding, ControlId, ControllerMode, DisplayInfo, FanPreset, OemAction, OemButton, PerfMode,
-    RefreshMode, Resolution, Sensors, Settings, SystemInfo, WindowsPowerMode,
+    RefreshMode, Sensors, Settings, SystemInfo, WindowsPowerMode,
 };
 use crate::updates::{self, AssessedUpdate, UpdateStatus};
 use gpui::{
@@ -1206,12 +1206,45 @@ impl AllyApp {
             // -- Display ------------------------------------------------------
             RowId::DisplayInfo => {}
             RowId::Refresh => {
-                let next = cycle(&RefreshMode::ALL, settings.refresh, dir);
+                let mut choices = self
+                    .display
+                    .as_ref()
+                    .map(|display| display.refresh_modes_for(settings.resolution))
+                    .unwrap_or_else(|| vec![RefreshMode::Auto]);
+                if !choices.contains(&settings.refresh) {
+                    choices.push(settings.refresh);
+                }
+                let next = cycle(&choices, settings.refresh, dir);
                 self.commit(|s| s.refresh = next, Apply::Refresh);
             }
             RowId::Resolution => {
-                let next = cycle(&Resolution::ALL, settings.resolution, dir);
-                self.commit(|s| s.resolution = next, Apply::Resolution);
+                let mut choices = self
+                    .display
+                    .as_ref()
+                    .map(DisplayInfo::available_resolutions)
+                    .unwrap_or_default();
+                if !choices.contains(&settings.resolution) {
+                    choices.push(settings.resolution);
+                }
+                let next = cycle(&choices, settings.resolution, dir);
+                let refresh =
+                    if settings.refresh == RefreshMode::Auto {
+                        settings.refresh
+                    } else if let Some(display) = &self.display {
+                        RefreshMode::from_hz(display.best_refresh_rate(
+                            next,
+                            settings.refresh.target_hz(self.sensors.on_ac),
+                        ))
+                    } else {
+                        settings.refresh
+                    };
+                self.commit(
+                    move |s| {
+                        s.resolution = next;
+                        s.refresh = refresh;
+                    },
+                    Apply::Resolution,
+                );
             }
             RowId::BrightnessUp | RowId::BrightnessDown => {
                 if adjust == Adjust::Confirm {
@@ -1859,7 +1892,7 @@ fn performance_rows(app: &AllyApp, settings: &Settings) -> Vec<Row> {
 }
 
 fn display_rows(app: &AllyApp, settings: &Settings) -> Vec<Row> {
-    let current = match app.display {
+    let current = match app.display.as_ref() {
         Some(info) => format!(
             "{} × {} @ {} Hz (max {} Hz)",
             info.width, info.height, info.refresh_hz, info.max_refresh_hz
