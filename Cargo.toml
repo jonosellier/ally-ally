@@ -1,6 +1,6 @@
 [package]
 name = "ally-ally"
-version = "0.0.8"
+version = "0.0.9"
 edition = "2024"
 description = "A fullscreen, controller-first G-Helper-style control app for the ASUS ROG Ally and ROG Ally X"
 license = "MIT"

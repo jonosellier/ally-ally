@@ -26,7 +26,7 @@ use std::path::PathBuf;
 
 /// Pinned release this installer installs. Bump with each release and
 /// rebuild the installer; never silently install "latest".
-pub const VERSION: &str = "0.0.8";
+pub const VERSION: &str = "0.0.9";
 
 pub const APP_ZIP: &str = "ally-ally-win-x64.zip";
 pub const WIDGET_ZIP: &str = "ally-ally-gamebar-widget.zip";
@@ -110,7 +110,7 @@ impl Source {
 
 /// Parse a `SHA256SUMS.txt` in the usual `sha256sum` format:
 /// `<64 hex chars><space><space-or-*><filename>` per line. Blank lines
-/// and `#` comments are ignored; anything else malformed is an error —
+/// and `#` comments are ignored; anything else malformed is an error â€”
 /// a checksum file we cannot parse must not be treated as "no checks".
 pub fn parse_sha256sums(text: &str) -> Result<HashMap<String, String>> {
     let mut sums = HashMap::new();
@@ -179,7 +179,7 @@ pub fn install_dir() -> PathBuf {
     PathBuf::from("ally-ally")
 }
 
-/// The UI exe (`ally-ally.exe`) in the install dir — shortcut and
+/// The UI exe (`ally-ally.exe`) in the install dir â€” shortcut and
 /// launch-after-install target. The daemon exe sits beside it; see
 /// `install::daemon_exe_path`.
 pub fn app_exe_path() -> PathBuf {
@@ -236,7 +236,7 @@ cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc  ./SHA256SUMS.t
 
     #[test]
     fn sha256_known_vector() {
-        // SHA-256("") — well-known test vector.
+        // SHA-256("") â€” well-known test vector.
         assert_eq!(
             sha256_hex(b""),
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
