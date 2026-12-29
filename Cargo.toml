@@ -8,8 +8,9 @@ license = "MIT"
 [dependencies]
 # GPUI went standalone at 0.3.0 (Dec 2026). Pin exactly: GPUI types are
 # source-specific, and a second copy in the graph breaks type identity.
-gpui = "=0.3.0"
-gpui_platform = { version = "=0.3.0", features = ["font-kit", "wayland", "x11"] }
+gpui = { package = "gpui-pre", version = "=0.3.16" }
+gpui-winui = "0.1.0"
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.16", features = ["font-kit", "wayland", "x11", "runtime_shaders"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 anyhow = "1"

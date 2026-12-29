@@ -21,129 +21,73 @@ use crate::model::{
 };
 use crate::updates::{self, AssessedUpdate, UpdateStatus};
 use gpui::{
-    Bounds, Context, FocusHandle, FontWeight, KeyDownEvent, QuitMode, Render, ScrollHandle, Task,
-    TaskExt, Window, WindowBounds, WindowOptions, div, prelude::*, px, rgb, size,
+    Bounds, Context, FocusHandle, FontWeight, Hsla, KeyDownEvent, QuitMode, Render, ScrollHandle,
+    Task, TaskExt, Window, WindowBounds, WindowOptions, div, prelude::*, px, rgb, size,
+};
+use gpui_winui::theme::keys;
+use gpui_winui::{
+    Button, NavigationView, NavigationViewBackButtonVisible, NavigationViewItem,
+    NavigationViewItemInfoBadge, NavigationViewPaneDisplayMode, Slider, SystemBackdrop,
+    ToggleSwitch, WinUiRoot,
 };
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 // ---------------------------------------------------------------------------
-// Theme
+// Theme (gpui-winui resources; system light/dark + accent handled there)
 // ---------------------------------------------------------------------------
 
-/// Windows 11 Fluent tokens, resolved from the user's system theme
-/// (light/dark) and accent colour at startup. Registry sources:
-/// HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize
-/// AppsUseLightTheme, and HKCU\Software\Microsoft\Windows\DWM
-/// AccentColor (ABGR DWORD). Off Windows: dark + default blue accent.
+/// Colours for the custom divs that remain (cards, picker, toast, header,
+/// footer hints), resolved each frame from the active WinUI theme so they
+/// track the system theme/accent exactly like the WinUI controls do.
 #[derive(Clone, Copy)]
-struct Theme {
-    light: bool,
-    bg: u32,
-    panel: u32,
-    card: u32,
-    card_selected: u32,
-    border: u32,
-    text: u32,
-    muted: u32,
-    faint: u32,
-    accent: u32,
-    accent_soft: u32,
-    good: u32,
-    warn: u32,
-    bad: u32,
+struct Palette {
+    text: Hsla,
+    muted: Hsla,
+    faint: Hsla,
+    card: Hsla,
+    card_selected: Hsla,
+    border: Hsla,
+    accent: Hsla,
+    accent_soft: Hsla,
+    panel: Hsla,
+    good: Hsla,
+    warn: Hsla,
+    bad: Hsla,
+    /// WinUI text colour as 0xRRGGBB, for tinting monochrome glyphs.
+    glyph_tint: u32,
 }
 
-fn blend(a: u32, b: u32, t: f32) -> u32 {
-    let mix = |shift: u32| {
-        let (x, y) = ((a >> shift) & 0xFF, (b >> shift) & 0xFF);
-        ((x as f32 + (y as f32 - x as f32) * t) as u32) << shift
-    };
-    mix(16) | mix(8) | mix(0)
-}
-
-impl Theme {
-    fn resolve() -> Theme {
-        let (light, accent) = system_theme();
-        // Fluent neutral ramps (Win11 Settings-like surfaces).
-        let (bg, panel, card, border, text, muted, faint) = if light {
-            (
-                0xF3F3F3, 0xF9F9F9, 0xFFFFFF, 0xE5E5E5, 0x1B1B1B, 0x5D5D5D, 0x8A8A8A,
-            )
-        } else {
-            (
-                0x202020, 0x2C2C2C, 0x2B2B2B, 0x3D3D3D, 0xFFFFFF, 0xC7C7C7, 0x9A9A9A,
-            )
-        };
-        Theme {
-            light,
-            bg,
-            panel,
-            card,
-            card_selected: blend(card, accent, if light { 0.14 } else { 0.28 }),
-            border,
-            text,
-            muted,
-            faint,
-            accent,
-            accent_soft: blend(bg, accent, if light { 0.16 } else { 0.32 }),
-            good: if light { 0x0F7B0F } else { 0x6CCB5F },
-            warn: if light { 0x9D5D00 } else { 0xFCE100 },
-            bad: if light { 0xC42B1C } else { 0xFF99A4 },
+impl Palette {
+    fn resolve(cx: &gpui::App) -> Palette {
+        let theme = gpui_winui::active_theme(cx);
+        let color = |key| gpui_winui::paint::hsla(theme.color(key));
+        let text = theme.color(keys::TEXT_FILL_COLOR_PRIMARY);
+        Palette {
+            text: color(keys::TEXT_FILL_COLOR_PRIMARY),
+            muted: color(keys::TEXT_FILL_COLOR_SECONDARY),
+            faint: color(keys::TEXT_FILL_COLOR_TERTIARY),
+            card: color(keys::CARD_BACKGROUND_FILL_COLOR_DEFAULT),
+            card_selected: color(keys::SUBTLE_FILL_COLOR_SECONDARY),
+            border: color(keys::CARD_STROKE_COLOR_DEFAULT),
+            accent: color(keys::ACCENT_FILL_COLOR_DEFAULT_BRUSH),
+            accent_soft: color(keys::SUBTLE_FILL_COLOR_SECONDARY),
+            panel: color(keys::LAYER_FILL_COLOR_DEFAULT),
+            good: color(keys::SYSTEM_FILL_COLOR_SUCCESS),
+            warn: color(keys::SYSTEM_FILL_COLOR_CAUTION),
+            bad: color(keys::SYSTEM_FILL_COLOR_CRITICAL),
+            glyph_tint: text.to_argb() & 0x00FF_FFFF,
         }
     }
-}
 
-fn theme() -> &'static Theme {
-    static THEME: std::sync::OnceLock<Theme> = std::sync::OnceLock::new();
-    THEME.get_or_init(Theme::resolve)
-}
-
-#[cfg(windows)]
-fn system_theme() -> (bool, u32) {
-    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
-    use windows::core::PCWSTR;
-    fn wide(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(Some(0)).collect()
+    fn tone(&self, tone: InfoTone) -> Hsla {
+        match tone {
+            InfoTone::Good => self.good,
+            InfoTone::Warn => self.warn,
+            InfoTone::Bad => self.bad,
+            InfoTone::Muted => self.muted,
+        }
     }
-    fn dword(path: &str, value: &str) -> Option<u32> {
-        let (path_w, value_w) = (wide(path), wide(value));
-        let mut data = 0u32;
-        let mut size = 4u32;
-        // SAFETY: buffers sized as declared; NUL-terminated wide strings.
-        let result = unsafe {
-            RegGetValueW(
-                HKEY_CURRENT_USER,
-                PCWSTR(path_w.as_ptr()),
-                PCWSTR(value_w.as_ptr()),
-                RRF_RT_REG_DWORD,
-                None,
-                Some(&mut data as *mut u32 as *mut core::ffi::c_void),
-                Some(&mut size),
-            )
-        };
-        result.is_ok().then_some(data)
-    }
-    let light = dword(
-        r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
-        "AppsUseLightTheme",
-    )
-    .map(|v| v != 0)
-    .unwrap_or(false);
-    // AccentColor is stored ABGR; convert to RGB. Default Win11 blue.
-    let accent = dword(r"Software\Microsoft\Windows\DWM", "AccentColor")
-        .map(|abgr| {
-            let (r, g, b) = (abgr & 0xFF, (abgr >> 8) & 0xFF, (abgr >> 16) & 0xFF);
-            (r << 16) | (g << 8) | b
-        })
-        .filter(|a| *a != 0)
-        .unwrap_or(0x0067C0);
-    (light, accent)
-}
-
-#[cfg(not(windows))]
-fn system_theme() -> (bool, u32) {
-    (false, 0x0067C0)
 }
 
 // ---------------------------------------------------------------------------
@@ -207,19 +151,20 @@ impl Glyph {
         !matches!(self, Glyph::A | Glyph::B | Glyph::X | Glyph::Y)
     }
 
-    fn image(self) -> std::sync::Arc<gpui::RenderImage> {
+    fn image(self, tint: u32) -> std::sync::Arc<gpui::RenderImage> {
         static CACHE: std::sync::OnceLock<
-            std::sync::Mutex<std::collections::HashMap<Glyph, std::sync::Arc<gpui::RenderImage>>>,
+            std::sync::Mutex<
+                std::collections::HashMap<(Glyph, u32), std::sync::Arc<gpui::RenderImage>>,
+            >,
         > = std::sync::OnceLock::new();
         let cache = CACHE.get_or_init(Default::default);
-        if let Some(img) = cache.lock().unwrap().get(&self) {
+        if let Some(img) = cache.lock().unwrap().get(&(self, tint)) {
             return img.clone();
         }
         let decoded = image::load_from_memory(self.bytes())
             .expect("embedded glyph PNG decodes")
             .to_rgba8();
         let (w, h) = decoded.dimensions();
-        let tint = theme().text;
         let (tr, tg, tb) = ((tint >> 16) as u8, (tint >> 8) as u8, tint as u8);
         let mut bgra = image::RgbaImage::new(w, h);
         for (dst, src) in bgra.pixels_mut().zip(decoded.pixels()) {
@@ -232,12 +177,12 @@ impl Glyph {
             };
         }
         let img = std::sync::Arc::new(gpui::RenderImage::new(vec![image::Frame::new(bgra)]));
-        cache.lock().unwrap().insert(self, img.clone());
+        cache.lock().unwrap().insert((self, tint), img.clone());
         img
     }
 
-    fn element(self, size: f32) -> gpui::AnyElement {
-        gpui::img(self.image())
+    fn element(self, size: f32, tint: u32) -> gpui::AnyElement {
+        gpui::img(self.image(tint))
             .size(px(size))
             .flex_shrink_0()
             .into_any_element()
@@ -248,11 +193,12 @@ fn hint(
     glyphs: impl IntoIterator<Item = Glyph>,
     label: &'static str,
     layout: Layout,
+    tint: u32,
 ) -> gpui::AnyElement {
     let glyph_size = layout.s(24.).as_f32();
     let glyphs = glyphs
         .into_iter()
-        .map(|glyph| glyph.element(glyph_size))
+        .map(|glyph| glyph.element(glyph_size, tint))
         .collect::<Vec<_>>();
 
     div()
@@ -387,6 +333,19 @@ impl Page {
         }
     }
 
+    fn icon(&self) -> gpui_winui::icons::Glyph {
+        use gpui_winui::icons::glyphs;
+        match self {
+            Page::Performance => glyphs::POWER_BUTTON,
+            Page::Display => glyphs::SETTINGS_DISPLAY_SOUND,
+            Page::Battery => glyphs::BATTERY9,
+            Page::Controller => glyphs::GAME,
+            Page::Buttons => glyphs::TOUCH,
+            Page::Updates => glyphs::SYNC,
+            Page::System => glyphs::SETTINGS,
+        }
+    }
+
     fn index(&self) -> usize {
         Page::ALL.iter().position(|p| p == self).unwrap_or(0)
     }
@@ -467,7 +426,10 @@ enum RowId {
 #[derive(Debug, Clone)]
 enum Control {
     Slider {
-        fraction: f32,
+        value: i32,
+        min: i32,
+        max: i32,
+        step: i32,
         text: String,
     },
     Toggle(bool),
@@ -477,7 +439,17 @@ enum Control {
     Picker(String),
     Action(String),
     Info(String),
-    InfoColoured(String, u32),
+    InfoColoured(String, InfoTone),
+}
+
+/// Semantic colour for info text, resolved against the WinUI theme at
+/// render time (row building has no `App` to resolve colours from).
+#[derive(Debug, Clone, Copy)]
+enum InfoTone {
+    Good,
+    Warn,
+    Bad,
+    Muted,
 }
 
 #[derive(Debug, Clone)]
@@ -523,14 +495,12 @@ impl Row {
     }
 }
 
-fn slider(value: i32, min: i32, max: i32, text: String) -> Control {
-    let fraction = if max > min {
-        (value - min) as f32 / (max - min) as f32
-    } else {
-        0.0
-    };
+fn slider(value: i32, min: i32, max: i32, step: i32, text: String) -> Control {
     Control::Slider {
-        fraction: fraction.clamp(0.0, 1.0),
+        value,
+        min,
+        max,
+        step,
         text,
     }
 }
@@ -1109,25 +1079,13 @@ impl AllyApp {
                 );
             }
             RowId::Spl | RowId::Sppt | RowId::Fppt => {
-                self.commit(
-                    |s| {
-                        let profile = s.profile_mut(mode);
-                        // Editing limits is the intent to use them.
-                        profile.apply_power_limits = true;
-                        let limits = &mut profile.limits;
-                        match id {
-                            RowId::Spl => {
-                                limits.spl = stepped(limits.spl as i32, dir, 1, 5, 50) as u8
-                            }
-                            RowId::Sppt => {
-                                limits.sppt = stepped(limits.sppt as i32, dir, 1, 5, 50) as u8
-                            }
-                            _ => limits.fppt = stepped(limits.fppt as i32, dir, 1, 5, 50) as u8,
-                        }
-                        limits.clamp();
-                    },
-                    Apply::Profile,
-                );
+                let limits = &settings.profile(mode).limits;
+                let current = match id {
+                    RowId::Spl => limits.spl,
+                    RowId::Sppt => limits.sppt,
+                    _ => limits.fppt,
+                } as i32;
+                self.set_slider_value(id, stepped(current, dir, 1, 5, 50));
             }
             RowId::FanPreset => {
                 let next = cycle(&FanPreset::ALL, settings.profile(mode).fan_preset, dir);
@@ -1138,24 +1096,14 @@ impl AllyApp {
                 self.selected[self.page.index()] = sel;
             }
             RowId::CpuFan(i) | RowId::GpuFan(i) => {
-                let cpu = matches!(id, RowId::CpuFan(_));
-                self.commit(
-                    |s| {
-                        let profile = s.profile_mut(mode);
-                        let curve = if cpu {
-                            &mut profile.cpu_fan
-                        } else {
-                            &mut profile.gpu_fan
-                        };
-                        // Clamp between neighbours so the curve stays
-                        // non-decreasing, as the firmware expects.
-                        let lo = if i == 0 { 0 } else { curve.percents[i - 1] };
-                        let hi = if i == 7 { 100 } else { curve.percents[i + 1] };
-                        curve.percents[i] =
-                            stepped(curve.percents[i] as i32, dir, 5, lo as i32, hi as i32) as u8;
-                    },
-                    Apply::Profile,
-                );
+                let profile = settings.profile(mode);
+                let curve = if matches!(id, RowId::CpuFan(_)) {
+                    &profile.cpu_fan
+                } else {
+                    &profile.gpu_fan
+                };
+                let next = stepped(curve.percents[i] as i32, dir, 5, 0, 100);
+                self.set_slider_value(id, next);
             }
             RowId::WinPower => {
                 let next = cycle(
@@ -1264,8 +1212,8 @@ impl AllyApp {
                 self.commit(|s| s.battery_limit = next, Apply::BatteryLimit);
             }
             RowId::BatteryLimitSlider => {
-                let next = stepped(settings.battery_limit as i32, dir, 1, 40, 100) as u8;
-                self.commit(|s| s.battery_limit = next, Apply::BatteryLimit);
+                let next = stepped(settings.battery_limit as i32, dir, 1, 40, 100);
+                self.set_slider_value(id, next);
             }
             RowId::ChargeFullOnce => {
                 if adjust == Adjust::Confirm {
@@ -1289,35 +1237,12 @@ impl AllyApp {
                 self.commit(|s| s.controller_mode = next, Apply::Controller);
             }
             RowId::Vibration => {
-                let next = stepped(settings.vibration as i32, dir, 5, 0, 100) as u8;
-                self.commit(|s| s.vibration = next, Apply::Controller);
+                let next = stepped(settings.vibration as i32, dir, 5, 0, 100);
+                self.set_slider_value(id, next);
             }
             RowId::Deadzone(i) => {
-                self.commit(
-                    |s| {
-                        let dz = &mut s.deadzones;
-                        let fields = [
-                            &mut dz.ls_min,
-                            &mut dz.ls_max,
-                            &mut dz.rs_min,
-                            &mut dz.rs_max,
-                            &mut dz.lt_min,
-                            &mut dz.lt_max,
-                            &mut dz.rt_min,
-                            &mut dz.rt_max,
-                        ];
-                        // Keep min <= max within each pair by clamping the
-                        // edited side against its partner.
-                        let partner = *fields[i ^ 1];
-                        let (lo, hi) = if i % 2 == 0 {
-                            (0, partner as i32)
-                        } else {
-                            (partner as i32, 100)
-                        };
-                        *fields[i] = stepped(*fields[i] as i32, dir, 1, lo, hi) as u8;
-                    },
-                    Apply::Controller,
-                );
+                let current = deadzone_values(&settings)[i] as i32;
+                self.set_slider_value(id, stepped(current, dir, 1, 0, 100));
             }
             RowId::BindingLayer => {
                 self.secondary_layer = !self.secondary_layer;
@@ -1329,17 +1254,7 @@ impl AllyApp {
             }
             RowId::Turbo(control) => {
                 let current = settings.turbo_ms.get(&control).copied().unwrap_or(0);
-                let next = stepped(current as i32, dir, 50, 0, 500) as u16;
-                self.commit(
-                    |s| {
-                        if next == 0 {
-                            s.turbo_ms.remove(&control);
-                        } else {
-                            s.turbo_ms.insert(control, next);
-                        }
-                    },
-                    Apply::Controller,
-                );
+                self.set_slider_value(id, stepped(current as i32, dir, 50, 0, 500));
             }
 
             // -- Buttons --------------------------------------------------------
@@ -1466,6 +1381,102 @@ impl AllyApp {
                     cx.quit();
                 }
             }
+        }
+    }
+    /// Absolute-value counterpart of the slider arms in `adjust_row`, for
+    /// the WinUI Slider's `on_change`. Same clamps and Apply kinds; the
+    /// controller Left/Right path computes a stepped value and lands here
+    /// too, so both input methods share one write path.
+    fn set_slider_value(&mut self, id: RowId, value: i32) {
+        let settings = self.settings_snapshot();
+        let mode = settings.active_mode;
+        match id {
+            RowId::Spl | RowId::Sppt | RowId::Fppt => {
+                let value = value.clamp(5, 50) as u8;
+                self.commit(
+                    |s| {
+                        let profile = s.profile_mut(mode);
+                        // Editing limits is the intent to use them.
+                        profile.apply_power_limits = true;
+                        let limits = &mut profile.limits;
+                        match id {
+                            RowId::Spl => limits.spl = value,
+                            RowId::Sppt => limits.sppt = value,
+                            _ => limits.fppt = value,
+                        }
+                        limits.clamp();
+                    },
+                    Apply::Profile,
+                );
+            }
+            RowId::CpuFan(i) | RowId::GpuFan(i) => {
+                let cpu = matches!(id, RowId::CpuFan(_));
+                self.commit(
+                    |s| {
+                        let profile = s.profile_mut(mode);
+                        let curve = if cpu {
+                            &mut profile.cpu_fan
+                        } else {
+                            &mut profile.gpu_fan
+                        };
+                        // Clamp between neighbours so the curve stays
+                        // non-decreasing, as the firmware expects.
+                        let lo = if i == 0 { 0 } else { curve.percents[i - 1] };
+                        let hi = if i == 7 { 100 } else { curve.percents[i + 1] };
+                        curve.percents[i] = value.clamp(lo as i32, hi as i32) as u8;
+                    },
+                    Apply::Profile,
+                );
+            }
+            RowId::BatteryLimitSlider => {
+                let next = value.clamp(40, 100) as u8;
+                self.commit(|s| s.battery_limit = next, Apply::BatteryLimit);
+            }
+            RowId::Vibration => {
+                let next = value.clamp(0, 100) as u8;
+                self.commit(|s| s.vibration = next, Apply::Controller);
+            }
+            RowId::Deadzone(i) => {
+                self.commit(
+                    |s| {
+                        let dz = &mut s.deadzones;
+                        let fields = [
+                            &mut dz.ls_min,
+                            &mut dz.ls_max,
+                            &mut dz.rs_min,
+                            &mut dz.rs_max,
+                            &mut dz.lt_min,
+                            &mut dz.lt_max,
+                            &mut dz.rt_min,
+                            &mut dz.rt_max,
+                        ];
+                        // Keep min <= max within each pair by clamping the
+                        // edited side against its partner.
+                        let partner = *fields[i ^ 1];
+                        let (lo, hi) = if i % 2 == 0 {
+                            (0, partner as i32)
+                        } else {
+                            (partner as i32, 100)
+                        };
+                        *fields[i] = value.clamp(lo, hi) as u8;
+                    },
+                    Apply::Controller,
+                );
+            }
+            RowId::Turbo(control) => {
+                let next = value.clamp(0, 500) as u16;
+                self.commit(
+                    |s| {
+                        if next == 0 {
+                            s.turbo_ms.remove(&control);
+                        } else {
+                            s.turbo_ms.insert(control, next);
+                        }
+                    },
+                    Apply::Controller,
+                );
+            }
+            _ => {}
         }
     }
 }
@@ -1775,19 +1786,19 @@ fn performance_rows(app: &AllyApp, settings: &Settings) -> Vec<Row> {
         Row::new(
             RowId::Spl,
             "SPL (sustained)",
-            slider(limits.spl as i32, 5, 50, format!("{} W", limits.spl)),
+            slider(limits.spl as i32, 5, 50, 1, format!("{} W", limits.spl)),
         )
         .hint("Sustained power limit. Firmware clamps around 30 W on AC."),
         Row::new(
             RowId::Sppt,
             "sPPT (slow boost)",
-            slider(limits.sppt as i32, 5, 50, format!("{} W", limits.sppt)),
+            slider(limits.sppt as i32, 5, 50, 1, format!("{} W", limits.sppt)),
         )
         .hint("~2 minute boost limit. Kept ≥ SPL."),
         Row::new(
             RowId::Fppt,
             "fPPT (fast boost)",
-            slider(limits.fppt as i32, 5, 50, format!("{} W", limits.fppt)),
+            slider(limits.fppt as i32, 5, 50, 1, format!("{} W", limits.fppt)),
         )
         .hint("~10 second boost limit. Kept ≥ sPPT."),
         Row::new(
@@ -1809,6 +1820,7 @@ fn performance_rows(app: &AllyApp, settings: &Settings) -> Vec<Row> {
                         profile.cpu_fan.percents[i] as i32,
                         0,
                         100,
+                        5,
                         format!("{}%", profile.cpu_fan.percents[i]),
                     ),
                 )
@@ -1837,6 +1849,7 @@ fn performance_rows(app: &AllyApp, settings: &Settings) -> Vec<Row> {
                     profile.gpu_fan.percents[i] as i32,
                     0,
                     100,
+                    5,
                     format!("{}%", profile.gpu_fan.percents[i]),
                 ),
             );
@@ -1978,6 +1991,7 @@ fn battery_rows(app: &AllyApp, settings: &Settings) -> Vec<Row> {
                 settings.battery_limit as i32,
                 40,
                 100,
+                1,
                 format!("{}%", settings.battery_limit),
             ),
         )
@@ -2036,6 +2050,7 @@ fn controller_rows(app: &AllyApp, settings: &Settings) -> Vec<Row> {
                 settings.vibration as i32,
                 0,
                 100,
+                5,
                 format!("{}%", settings.vibration),
             ),
         ),
@@ -2046,7 +2061,7 @@ fn controller_rows(app: &AllyApp, settings: &Settings) -> Vec<Row> {
         let mut row = Row::new(
             RowId::Deadzone(i),
             *label,
-            slider(value as i32, 0, 100, format!("{value}%")),
+            slider(value as i32, 0, 100, 1, format!("{value}%")),
         );
         if i == 0 {
             row = row
@@ -2093,6 +2108,7 @@ fn controller_rows(app: &AllyApp, settings: &Settings) -> Vec<Row> {
                 ms as i32,
                 0,
                 500,
+                50,
                 if ms == 0 {
                     "Off".into()
                 } else {
@@ -2224,7 +2240,7 @@ fn updates_rows(app: &AllyApp) -> Vec<Row> {
             rows.push(Row::new(
                 RowId::UpdatesSummary,
                 "Status",
-                Control::InfoColoured(format!("Check failed: {e}"), theme().bad),
+                Control::InfoColoured(format!("Check failed: {e}"), InfoTone::Bad),
             ));
         }
         UpdatesState::Done(list) => {
@@ -2233,17 +2249,17 @@ fn updates_rows(app: &AllyApp) -> Vec<Row> {
                 RowId::UpdatesSummary,
                 "Status",
                 if newer == 0 {
-                    Control::InfoColoured("No updates available".into(), theme().good)
+                    Control::InfoColoured("No updates available".into(), InfoTone::Good)
                 } else {
-                    Control::InfoColoured(format!("{newer} update(s) available"), theme().warn)
+                    Control::InfoColoured(format!("{newer} update(s) available"), InfoTone::Warn)
                 },
             ));
             for (i, assessed) in list.iter().enumerate() {
                 let installed = assessed.installed_version.as_deref().unwrap_or("unknown");
                 let (status_text, colour) = match assessed.status {
-                    UpdateStatus::Newer => ("Update", theme().warn),
-                    UpdateStatus::UpToDate => ("Up to date", theme().good),
-                    UpdateStatus::Unknown => ("Unknown", theme().muted),
+                    UpdateStatus::Newer => ("Update", InfoTone::Warn),
+                    UpdateStatus::UpToDate => ("Up to date", InfoTone::Good),
+                    UpdateStatus::Unknown => ("Unknown", InfoTone::Muted),
                 };
                 let mut row = Row::new(
                     RowId::UpdateRow(i),
@@ -2430,7 +2446,12 @@ fn fmt_temp(temp: Option<f32>) -> String {
 }
 
 impl AllyApp {
-    fn render_header(&self, settings: &Settings, layout: Layout) -> impl IntoElement {
+    fn render_header(
+        &self,
+        settings: &Settings,
+        layout: Layout,
+        palette: Palette,
+    ) -> impl IntoElement {
         let profile = settings.profile(settings.active_mode);
         let spl = if profile.apply_power_limits {
             profile.limits.spl
@@ -2501,7 +2522,7 @@ impl AllyApp {
                     div()
                         .flex_shrink_0()
                         .text_size(layout.s(16.))
-                        .text_color(rgb(theme().muted))
+                        .text_color(palette.muted)
                         .child(self.system.model.label()),
                 )
             })
@@ -2511,8 +2532,8 @@ impl AllyApp {
                         .px(layout.s(8.))
                         .py(layout.s(4.))
                         .rounded_md()
-                        .bg(rgb(theme().accent_soft))
-                        .text_color(rgb(theme().warn))
+                        .bg(palette.accent_soft)
+                        .text_color(palette.warn)
                         .text_size(layout.s(14.))
                         .font_weight(FontWeight::BOLD)
                         .child("MOCK"),
@@ -2525,7 +2546,7 @@ impl AllyApp {
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_size(layout.s(16.))
-                    .text_color(rgb(theme().muted))
+                    .text_color(palette.muted)
                     .child(stats),
             )
             .child(
@@ -2537,102 +2558,93 @@ impl AllyApp {
             )
     }
 
-    fn render_sidebar(&self, layout: Layout, cx: &mut Context<Self>) -> impl IntoElement {
+    /// WinUI NavigationView shell: pane items per page (InfoBadge on
+    /// Updates), content is the page title + rows. Selection is controlled
+    /// by `self.page`; controller LB/RB and mouse both land in goto_page.
+    fn render_nav(
+        &self,
+        content: gpui::AnyElement,
+        layout: Layout,
+        palette: Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let newer = self.updates.newer_count();
-        let items: Vec<_> = Page::ALL
+        let items: Vec<NavigationViewItem> = Page::ALL
             .iter()
             .map(|page| {
-                let selected = *page == self.page;
-                let page = *page;
-                let selection_bar =
-                    div()
-                        .w(layout.s(4.))
-                        .h(layout.s(28.))
-                        .rounded_full()
-                        .bg(if selected {
-                            rgb(theme().accent)
-                        } else {
-                            rgb(theme().panel)
-                        });
-                div()
-                    .id(gpui::ElementId::named_usize("page", page.index()))
-                    .flex_shrink_0()
-                    .min_h(layout.s(44.).max(layout.s(36.)))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(layout.s(12.))
-                    .px(layout.s(12.))
-                    .py(layout.s(6.))
-                    .rounded_md()
-                    .cursor_pointer()
-                    .when(selected, |this| this.bg(rgb(theme().card_selected)))
-                    .hover(|this| this.bg(rgb(theme().card)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.goto_page(page);
-                        cx.notify();
-                    }))
-                    .child(selection_bar)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .whitespace_normal()
-                            .text_size(layout.s(16.))
-                            .when(selected, |this| this.font_weight(FontWeight::SEMIBOLD))
-                            .text_color(if selected {
-                                rgb(theme().text)
-                            } else {
-                                rgb(theme().muted)
-                            })
-                            .child(page.label()),
-                    )
-                    .when(page == Page::Updates && newer > 0, |this| {
-                        this.child(
-                            div()
-                                .min_w(layout.s(26.))
-                                .h(layout.s(26.))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded_full()
-                                .bg(rgb(theme().accent))
-                                .text_size(layout.s(14.))
-                                .font_weight(FontWeight::BOLD)
-                                .child(format!("{newer}")),
-                        )
-                    })
-                    .into_any_element()
+                let mut item =
+                    NavigationViewItem::new(page.label(), page.label()).icon(page.icon());
+                if *page == Page::Updates && newer > 0 {
+                    item = item.info_badge(NavigationViewItemInfoBadge::new(Some(newer as u32)));
+                }
+                item
             })
             .collect();
-
+        let entity = cx.entity();
         div()
-            .w(layout.sidebar_width())
-            .flex_shrink_0()
+            .flex_1()
             .min_h(px(0.))
+            .min_w(px(0.))
             .overflow_hidden()
-            .flex()
-            .flex_col()
-            .gap(layout.s(4.))
-            .p(layout.s(12.))
-            .children(items)
-            .child(div().flex_1())
             .child(
-                div()
-                    .px(layout.s(12.))
-                    .min_w(px(0.))
-                    .whitespace_normal()
-                    .text_size(layout.s(14.))
-                    .text_color(rgb(theme().faint))
-                    .child("LB / RB switch page"),
+                NavigationView::new("nav")
+                    .pane_display_mode(NavigationViewPaneDisplayMode::Left)
+                    .menu_items(items)
+                    .selected(Some(self.page.label()))
+                    .settings_visible(false)
+                    .back_button_visible(NavigationViewBackButtonVisible::Collapsed)
+                    .pane_toggle_button_visible(false)
+                    .open_pane_length(layout.sidebar_width().as_f32())
+                    .pane_footer(
+                        div()
+                            .px(layout.s(12.))
+                            .py(layout.s(8.))
+                            .min_w(px(0.))
+                            .whitespace_normal()
+                            .text_size(layout.s(14.))
+                            .text_color(palette.faint)
+                            .child("LB / RB switch page"),
+                    )
+                    .on_selection_changed(move |change, _window, app| {
+                        let key = change.selected_key.clone();
+                        let _ = entity.update(app, |this, cx| {
+                            if let Some(page) = Page::ALL.iter().find(|p| p.label() == key.as_ref())
+                            {
+                                this.goto_page(*page);
+                            }
+                            cx.notify();
+                        });
+                    })
+                    .content(content),
             )
     }
 
-    fn render_control(&self, control: &Control, layout: Layout) -> gpui::AnyElement {
+    /// WinUI controls for the row's value. Mouse interaction goes through
+    /// the same paths as controller input: ToggleSwitch/Button clicks call
+    /// `adjust_row(Confirm)`, Slider drags call `set_slider_value` (the
+    /// absolute-value path controller Left/Right also lands in). Clicking
+    /// elsewhere on the row keeps the old left/right-half behaviour.
+    fn render_control(
+        &self,
+        row_index: usize,
+        row_id: RowId,
+        control: &Control,
+        layout: Layout,
+        palette: Palette,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let page_index = self.page.index();
+        let element_id =
+            |kind: &'static str| gpui::ElementId::named_usize(kind, page_index * 1000 + row_index);
         match control {
-            Control::Slider { fraction, text } => {
-                // Bar shrinks with the window; the value stays readable.
-                let bar_width = layout.s((layout.width * 0.15).clamp(84., 220.)).as_f32();
+            Control::Slider {
+                value,
+                min,
+                max,
+                step,
+                text,
+            } => {
+                let entity = cx.entity();
                 div()
                     .flex()
                     .flex_row()
@@ -2641,36 +2653,20 @@ impl AllyApp {
                     .gap(layout.s(12.))
                     .child(
                         div()
-                            .relative()
-                            .w(px(bar_width))
-                            .h(layout.s(20.))
-                            .flex()
-                            .items_center()
+                            .w(layout.s((layout.width * 0.15).clamp(84., 220.)))
                             .child(
-                                div()
-                                    .w_full()
-                                    .h(layout.s(4.))
-                                    .rounded_full()
-                                    .bg(rgb(theme().border))
-                                    .child(
-                                        div()
-                                            .w(px(bar_width * fraction))
-                                            .h_full()
-                                            .rounded_full()
-                                            .bg(rgb(theme().accent)),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .absolute()
-                                    .left(
-                                        px((bar_width * fraction - layout.s(9.).as_f32()).max(0.)),
-                                    )
-                                    .size(layout.s(18.))
-                                    .rounded_full()
-                                    .bg(rgb(theme().accent))
-                                    .border_2()
-                                    .border_color(rgb(theme().card)),
+                                Slider::new(element_id("slider"))
+                                    .value(*value as f64)
+                                    .range(*min as f64, *max as f64)
+                                    .step_frequency(*step as f64)
+                                    .small_change(*step as f64)
+                                    .on_change(move |new_value, _window, app| {
+                                        let _ = entity.update(app, |this, cx| {
+                                            this.selected[page_index] = row_index;
+                                            this.set_slider_value(row_id, new_value.round() as i32);
+                                            cx.notify();
+                                        });
+                                    }),
                             ),
                     )
                     .child(
@@ -2683,103 +2679,69 @@ impl AllyApp {
                     )
                     .into_any_element()
             }
-            Control::Toggle(on) => div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .flex_shrink_0()
-                .gap(layout.s(12.))
-                .child(
-                    div()
-                        .w(layout.s(44.))
-                        .h(layout.s(24.))
-                        .rounded_full()
-                        .p(layout.s(3.))
-                        .flex()
-                        .border_1()
-                        .when(*on, |this| {
-                            this.justify_end()
-                                .bg(rgb(theme().accent))
-                                .border_color(rgb(theme().accent))
-                        })
-                        .when(!*on, |this| {
-                            this.justify_start()
-                                .bg(rgb(theme().card))
-                                .border_color(rgb(theme().faint))
-                        })
-                        .child(div().size(layout.s(16.)).rounded_full().bg(if *on {
-                            rgb(0xFFFFFF)
-                        } else {
-                            rgb(theme().muted)
-                        })),
-                )
-                .child(
-                    div()
-                        .min_w(layout.s(40.))
-                        .text_size(layout.s(16.))
-                        .text_color(if *on {
-                            rgb(theme().text)
-                        } else {
-                            rgb(theme().muted)
-                        })
-                        .child(if *on { "On" } else { "Off" }),
-                )
-                .into_any_element(),
-            Control::Choice(text) => div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .flex_shrink_0()
-                .gap(layout.s(8.))
-                .text_size(layout.s(18.))
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .text_color(rgb(theme().faint))
-                        .child("‹"),
-                )
-                .child(
-                    div()
-                        .min_w(layout.s((layout.width * 0.11).clamp(76., 150.)))
-                        .max_w(layout.s((layout.width * 0.22).clamp(110., 240.)))
-                        .whitespace_normal()
-                        .text_center()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(text.clone()),
-                )
-                .child(div().text_color(rgb(theme().faint)).child("›"))
-                .into_any_element(),
-            Control::Picker(text) => div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .flex_shrink_0()
-                .gap(layout.s(8.))
-                .text_size(layout.s(18.))
-                .child(
-                    div()
-                        .max_w(layout.s((layout.width * 0.24).clamp(120., 300.)))
-                        .whitespace_normal()
-                        .text_right()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(text.clone()),
-                )
-                .child(div().text_color(rgb(theme().faint)).child("›"))
-                .into_any_element(),
-            Control::Action(text) => div()
-                .flex_shrink_0()
-                .max_w(layout.s((layout.width * 0.26).clamp(130., 320.)))
-                .whitespace_normal()
-                .text_center()
-                .text_size(layout.s(16.))
-                .px(layout.s(16.))
-                .py(layout.s(8.))
-                .rounded_md()
-                .bg(rgb(theme().accent))
-                .text_color(rgb(0xFFFFFF))
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(text.clone())
-                .into_any_element(),
+            Control::Toggle(on) => {
+                let entity = cx.entity();
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .flex_shrink_0()
+                    .gap(layout.s(12.))
+                    .child(
+                        ToggleSwitch::new(element_id("toggle"))
+                            .is_on(*on)
+                            .on_content("On")
+                            .off_content("Off")
+                            .on_change(move |_is_on, window, app| {
+                                let _ = entity.update(app, |this, cx| {
+                                    this.selected[page_index] = row_index;
+                                    this.adjust_row(row_id, Adjust::Confirm, window, cx);
+                                    cx.notify();
+                                });
+                            }),
+                    )
+                    .into_any_element()
+            }
+            Control::Choice(text) => {
+                let entity = cx.entity();
+                Button::new(element_id("choice"))
+                    .content(format!("‹ {text} ›"))
+                    .on_click(move |_event, window, app| {
+                        let _ = entity.update(app, |this, cx| {
+                            this.selected[page_index] = row_index;
+                            this.adjust_row(row_id, Adjust::Confirm, window, cx);
+                            cx.notify();
+                        });
+                    })
+                    .into_any_element()
+            }
+            Control::Picker(text) => {
+                let entity = cx.entity();
+                Button::new(element_id("picker-button"))
+                    .content(format!("{text} ›"))
+                    .on_click(move |_event, window, app| {
+                        let _ = entity.update(app, |this, cx| {
+                            this.selected[page_index] = row_index;
+                            this.adjust_row(row_id, Adjust::Confirm, window, cx);
+                            cx.notify();
+                        });
+                    })
+                    .into_any_element()
+            }
+            Control::Action(text) => {
+                let entity = cx.entity();
+                Button::new(element_id("action"))
+                    .accent()
+                    .content(text.clone())
+                    .on_click(move |_event, window, app| {
+                        let _ = entity.update(app, |this, cx| {
+                            this.selected[page_index] = row_index;
+                            this.adjust_row(row_id, Adjust::Confirm, window, cx);
+                            cx.notify();
+                        });
+                    })
+                    .into_any_element()
+            }
             Control::Info(text) => div()
                 .flex_shrink(1.)
                 .min_w(px(0.))
@@ -2788,10 +2750,10 @@ impl AllyApp {
                 .overflow_hidden()
                 .text_size(layout.s(16.))
                 .text_right()
-                .text_color(rgb(theme().muted))
+                .text_color(palette.muted)
                 .child(text.clone())
                 .into_any_element(),
-            Control::InfoColoured(text, colour) => div()
+            Control::InfoColoured(text, tone) => div()
                 .flex_shrink(1.)
                 .min_w(px(0.))
                 .max_w(layout.s((layout.width * 0.36).clamp(150., 560.)))
@@ -2799,7 +2761,7 @@ impl AllyApp {
                 .overflow_hidden()
                 .text_size(layout.s(16.))
                 .text_right()
-                .text_color(rgb(*colour))
+                .text_color(palette.tone(*tone))
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(text.clone())
                 .into_any_element(),
@@ -2810,6 +2772,7 @@ impl AllyApp {
         &self,
         rows: &[Row],
         layout: Layout,
+        palette: Palette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let selected = self.selected_row(rows);
@@ -2850,13 +2813,12 @@ impl AllyApp {
                     .border_1()
                     .cursor_pointer()
                     .when(is_selected, |this| {
-                        this.bg(rgb(theme().card_selected))
-                            .border_color(rgb(theme().accent))
+                        this.bg(palette.card_selected).border_color(palette.accent)
                     })
                     .when(!is_selected, |this| {
-                        this.bg(rgb(theme().card)).border_color(rgb(theme().border))
+                        this.bg(palette.card).border_color(palette.border)
                     })
-                    .hover(|this| this.bg(rgb(theme().card_selected)))
+                    .hover(|this| this.bg(palette.card_selected))
                     .on_click(
                         cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
                             this.selected[this.page.index()] = i;
@@ -2900,13 +2862,13 @@ impl AllyApp {
                             .self_stretch()
                             .rounded_full()
                             .bg(if is_selected {
-                                rgb(theme().accent)
+                                palette.accent
                             } else {
-                                rgb(theme().card)
+                                palette.card
                             }),
                     )
                     .when_some(row.glyph, |this, glyph| {
-                        this.child(glyph.element(layout.s(36.).as_f32()))
+                        this.child(glyph.element(layout.s(36.).as_f32(), palette.glyph_tint))
                     })
                     .child(
                         // min_w(0) is the wrap fix: without it this flex
@@ -2938,12 +2900,12 @@ impl AllyApp {
                                         .min_w(px(0.))
                                         .whitespace_normal()
                                         .text_size(layout.s(14.))
-                                        .text_color(rgb(theme().muted))
+                                        .text_color(palette.muted)
                                         .child(hint),
                                 )
                             }),
                     )
-                    .child(self.render_control(&row.control, layout))
+                    .child(self.render_control(i, row_id, &row.control, layout, palette, cx))
                     .into_any_element(),
             );
         }
@@ -2963,7 +2925,12 @@ impl AllyApp {
             .children(children)
     }
 
-    fn render_picker(&self, layout: Layout, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+    fn render_picker(
+        &self,
+        layout: Layout,
+        palette: Palette,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
         let picker = self.picker.as_ref()?;
         let options: Vec<_> = picker
             .options
@@ -2977,9 +2944,9 @@ impl AllyApp {
                         .h(layout.s(24.))
                         .rounded_full()
                         .bg(if is_selected {
-                            rgb(theme().accent)
+                            palette.accent
                         } else {
-                            rgb(theme().panel)
+                            palette.panel
                         });
                 div()
                     .id(gpui::ElementId::named_usize("picker", i))
@@ -2993,8 +2960,8 @@ impl AllyApp {
                     .overflow_hidden()
                     .rounded_lg()
                     .cursor_pointer()
-                    .when(is_selected, |this| this.bg(rgb(theme().card_selected)))
-                    .hover(|this| this.bg(rgb(theme().card_selected)))
+                    .when(is_selected, |this| this.bg(palette.card_selected))
+                    .hover(|this| this.bg(palette.card_selected))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
                         if let Some(picker) = &mut this.picker {
@@ -3043,8 +3010,8 @@ impl AllyApp {
                         .flex_col()
                         .rounded_2xl()
                         .border_1()
-                        .border_color(rgb(theme().border))
-                        .bg(rgb(theme().panel))
+                        .border_color(palette.border)
+                        .bg(palette.panel)
                         .shadow_xl()
                         .occlude()
                         .child(
@@ -3052,7 +3019,7 @@ impl AllyApp {
                                 .px(layout.s(20.))
                                 .py(layout.s(16.))
                                 .border_b_1()
-                                .border_color(rgb(theme().border))
+                                .border_color(palette.border)
                                 .flex()
                                 .flex_row()
                                 .items_center()
@@ -3071,7 +3038,7 @@ impl AllyApp {
                                         div()
                                             .flex_shrink_0()
                                             .text_size(layout.s(14.))
-                                            .text_color(rgb(theme().muted))
+                                            .text_color(palette.muted)
                                             .child("A select · B cancel"),
                                     )
                                 }),
@@ -3094,7 +3061,7 @@ impl AllyApp {
         )
     }
 
-    fn render_toast(&self, layout: Layout) -> Option<gpui::AnyElement> {
+    fn render_toast(&self, layout: Layout, palette: Palette) -> Option<gpui::AnyElement> {
         let (message, _) = self.toast.as_ref()?;
         Some(
             div()
@@ -3116,8 +3083,8 @@ impl AllyApp {
                         .py(layout.s(12.))
                         .rounded_xl()
                         .border_1()
-                        .border_color(rgb(theme().border))
-                        .bg(rgb(theme().card_selected))
+                        .border_color(palette.border)
+                        .bg(palette.card_selected)
                         .shadow_xl()
                         .child(message.clone()),
                 )
@@ -3129,11 +3096,33 @@ impl AllyApp {
 impl Render for AllyApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let layout = Layout::from_window(window);
+        let palette = Palette::resolve(cx);
         let settings = self.settings_snapshot();
         let rows = build_rows(self.page, self, &settings);
         // Keep the stored selection valid as row counts change.
         let clamped = self.selected_row(&rows);
         self.selected[self.page.index()] = clamped;
+
+        // NavigationView content: page title + scrolling rows.
+        let content = div()
+            .size_full()
+            .min_w(px(0.))
+            .min_h(px(0.))
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .px(layout.s(32.))
+                    .pt(layout.s(16.))
+                    .pb(layout.s(8.))
+                    .min_w(px(0.))
+                    .whitespace_normal()
+                    .text_size(layout.s(30.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(self.page.label()),
+            )
+            .child(self.render_rows(&rows, layout, palette, cx))
+            .into_any_element();
 
         div()
             .size_full()
@@ -3141,43 +3130,15 @@ impl Render for AllyApp {
             .overflow_hidden()
             .flex()
             .flex_col()
-            .bg(rgb(theme().bg))
-            .text_color(rgb(theme().text))
+            // No background: the WinUiRoot Mica backdrop shows through.
+            .text_color(palette.text)
             .font_family("Segoe UI Variable Text")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 this.handle_key(event, window, cx);
             }))
-            .child(self.render_header(&settings, layout))
-            .child(
-                div()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .flex()
-                    .flex_row()
-                    .overflow_hidden()
-                    .child(self.render_sidebar(layout, cx))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .min_h(px(0.))
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .px(layout.s(32.))
-                                    .pt(layout.s(16.))
-                                    .pb(layout.s(8.))
-                                    .min_w(px(0.))
-                                    .whitespace_normal()
-                                    .text_size(layout.s(30.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(self.page.label()),
-                            )
-                            .child(self.render_rows(&rows, layout, cx)),
-                    ),
-            )
+            .child(self.render_header(&settings, layout, palette))
+            .child(self.render_nav(content, layout, palette, cx))
             .child(
                 div()
                     .h(layout.s(48.).max(layout.s(36.)))
@@ -3188,23 +3149,30 @@ impl Render for AllyApp {
                     .px(layout.s(24.))
                     .overflow_hidden()
                     .text_size(layout.s(14.))
-                    .text_color(rgb(theme().muted))
-                    .child(hint([Glyph::DpadY], "Navigate", layout))
-                    .child(hint([Glyph::A], "Select", layout))
+                    .text_color(palette.muted)
+                    .child(hint([Glyph::DpadY], "Navigate", layout, palette.glyph_tint))
+                    .child(hint([Glyph::A], "Select", layout, palette.glyph_tint))
                     .when(!layout.narrow(), |this| {
-                        this.child(hint([Glyph::DpadX], "Adjust", layout))
+                        this.child(hint([Glyph::DpadX], "Adjust", layout, palette.glyph_tint))
                     })
-                    .child(hint([Glyph::B], "Close", layout))
+                    .child(hint([Glyph::B], "Close", layout, palette.glyph_tint))
                     .when(layout.design_width() >= 900., |this| {
-                        this.child(hint([Glyph::Lb, Glyph::Rb], "Page", layout))
+                        this.child(hint(
+                            [Glyph::Lb, Glyph::Rb],
+                            "Page",
+                            layout,
+                            palette.glyph_tint,
+                        ))
                     })
                     .child(div().flex_1().min_w(px(0.)))
                     .child(format!("{} / {}", self.page.index() + 1, Page::ALL.len())),
             )
-            .when_some(self.render_picker(layout, cx), |this, picker| {
+            .when_some(self.render_picker(layout, palette, cx), |this, picker| {
                 this.child(picker)
             })
-            .when_some(self.render_toast(layout), |this, toast| this.child(toast))
+            .when_some(self.render_toast(layout, palette), |this, toast| {
+                this.child(toast)
+            })
     }
 }
 
@@ -3214,12 +3182,13 @@ impl Render for AllyApp {
 
 pub fn run(state: UiState) {
     gpui_platform::application().run(move |cx| {
+        gpui_winui::init(cx);
         cx.set_quit_mode(QuitMode::Explicit);
         let bounds = cx
             .primary_display()
             .map(|display| display.bounds())
             .unwrap_or_else(|| Bounds::centered(None, size(px(1920.), px(1080.)), cx));
-        cx.open_window(
+        WinUiRoot::open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Fullscreen(bounds)),
                 // Title doubles as the single-instance focus target.
@@ -3232,6 +3201,8 @@ pub fn run(state: UiState) {
                 show: true,
                 ..Default::default()
             },
+            SystemBackdrop::Mica,
+            cx,
             move |window, cx| cx.new(|cx| AllyApp::new(state, window, cx)),
         )
         .detach_and_log_err(cx);

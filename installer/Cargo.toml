@@ -11,14 +11,16 @@ license = "MIT"
 
 [dependencies]
 # Same exact pins as the main crate (GPUI types are source-specific).
-gpui = "=0.3.0"
-gpui_platform = { version = "=0.3.0", features = ["font-kit", "wayland", "x11"] }
+gpui = { package = "gpui-pre", version = "=0.3.16" }
+gpui-winui = "0.1.0"
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.16", features = ["font-kit", "wayland", "x11", "runtime_shaders"] }
 anyhow = "1"
 flume = "0.11"
 # Blocking HTTPS downloads on a background thread. proxy-from-env +
 # native-certs so downloads work behind TLS-terminating proxies.
 ureq = { version = "2", features = ["proxy-from-env", "native-certs"] }
 zip = { version = "2", default-features = false, features = ["deflate"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
 sha2 = "0.10"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 
