@@ -42,18 +42,34 @@ if (-not $SkipWidget) {
         & ./gamebar-widget/Generate-Assets.ps1
 
         # Locate MSBuild via vswhere (ships with VS / Build Tools).
+        # The widget is classic UWP: it needs the UWP workload (XAML
+        # compiler + .NET Native) and the Windows 11 SDK targeting pack,
+        # or MarkupCompilePass1 fails with WMC1006 (cannot resolve
+        # System.Runtime). CI gets both from the windows-latest image.
         $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
         if (-not (Test-Path $vswhere)) { throw 'vswhere not found; install VS Build Tools' }
         $msbuild = & $vswhere -latest -requires Microsoft.Component.MSBuild `
             -find 'MSBuild\**\Bin\MSBuild.exe' | Select-Object -First 1
         if (-not $msbuild) { throw 'MSBuild not found via vswhere' }
 
-        if (Get-Command nuget -ErrorAction SilentlyContinue) {
-            nuget restore gamebar-widget/AllyAllyWidget.sln
-            if ($LASTEXITCODE -ne 0) { throw 'nuget restore failed' }
-        } else {
-            Write-Warning 'nuget not on PATH; skipping restore (build may fail if packages are missing)'
+        $uwp = & $vswhere -latest -requires Microsoft.VisualStudio.Workload.Universal `
+            -property installationPath
+        if (-not $uwp) {
+            throw @"
+UWP workload not found. The Game Bar widget needs it (plus the Windows 11 SDK).
+Install with winget (elevated), then re-run:
+  winget install Microsoft.VisualStudio.2022.BuildTools --override "--quiet --add Microsoft.VisualStudio.Workload.Universal --add Microsoft.VisualStudio.Component.Windows11SDK.26100 --includeRecommended"
+or in Visual Studio Installer add: 'Universal Windows Platform development' + Windows 11 SDK (10.0.26100).
+"@
         }
+        $sdk = "${env:ProgramFiles(x86)}\Windows Kits\10\Platforms\UAP\10.0.26100.0"
+        if (-not (Test-Path $sdk)) {
+            Write-Warning "Windows 11 SDK 10.0.26100 targeting pack not found at $sdk; build will likely fail. Add Microsoft.VisualStudio.Component.Windows11SDK.26100 via VS Installer."
+        }
+
+        # Restore PackageReferences through MSBuild (no nuget.exe needed).
+        & $msbuild gamebar-widget/AllyAllyWidget.csproj /t:Restore /p:Platform=x64
+        if ($LASTEXITCODE -ne 0) { throw 'widget restore failed' }
 
         # Throwaway signing cert, same recipe as CI. Reused across runs so
         # reinstalls do not churn the trusted cert.
