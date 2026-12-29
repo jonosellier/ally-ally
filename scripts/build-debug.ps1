@@ -90,7 +90,7 @@ or in Visual Studio Installer add: 'Universal Windows Platform development' + Wi
             Export-Certificate -Cert $cert -FilePath $cer | Out-Null
             Set-Content $pwFile $password
         }
-        $password = Get-Content $pwFile -Raw
+        $password = (Get-Content $pwFile -Raw).Trim()
 
         & $msbuild gamebar-widget/AllyAllyWidget.csproj `
             /p:Configuration=Debug `
