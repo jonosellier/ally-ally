@@ -230,6 +230,7 @@ impl InstallerApp {
                 install::spawn_install(
                     InstallOptions {
                         install_widget: self.state.install_widget,
+                        claim_oem_widget: self.state.claim_oem_widget,
                         start_with_windows: self.state.start_with_windows,
                         source: self.source.clone(),
                     },
@@ -623,6 +624,15 @@ impl InstallerApp {
                          Windows will ask for administrator approval to trust the widget's \
                          signing certificate.",
                         Some(self.state.install_widget),
+                        cx,
+                    ))
+                    .child(self.option_row(
+                        layout,
+                        palette,
+                        OptionRow::ClaimOemWidget,
+                        "Make ally-ally the OEM Game Bar widget",
+                        "Claims the OEM widget slot so the Command Center button opens                          ally-ally quick settings instead of ASUS's widget. ASUS's                          setting is backed up and restored on uninstall.",
+                        Some(self.state.claim_oem_widget),
                         cx,
                     ))
                     .child(self.option_row(

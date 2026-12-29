@@ -54,12 +54,18 @@ impl WidgetOutcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OptionRow {
     Widget,
+    ClaimOemWidget,
     Autostart,
     Install,
 }
 
 impl OptionRow {
-    pub const ALL: [OptionRow; 3] = [OptionRow::Widget, OptionRow::Autostart, OptionRow::Install];
+    pub const ALL: [OptionRow; 4] = [
+        OptionRow::Widget,
+        OptionRow::ClaimOemWidget,
+        OptionRow::Autostart,
+        OptionRow::Install,
+    ];
 }
 
 /// What the UI should do after a navigation event. Side effects (exit,
@@ -77,6 +83,8 @@ pub enum Action {
 pub struct InstallerState {
     pub page: Page,
     pub install_widget: bool,
+    /// Claim the OEM Game Bar widget slot (displaces ASUS's widget).
+    pub claim_oem_widget: bool,
     pub start_with_windows: bool,
     /// Focused row index on the Options page.
     pub option_focus: usize,
@@ -95,6 +103,7 @@ impl Default for InstallerState {
         InstallerState {
             page: Page::Disclaimer,
             install_widget: true,
+            claim_oem_widget: false,
             start_with_windows: false,
             option_focus: 0,
             disclaimer_scroll: 0,
@@ -151,6 +160,16 @@ impl InstallerState {
                     match self.focused_option() {
                         OptionRow::Widget => {
                             self.install_widget = !self.install_widget;
+                            if !self.install_widget {
+                                self.claim_oem_widget = false;
+                            }
+                            Action::None
+                        }
+                        OptionRow::ClaimOemWidget => {
+                            self.claim_oem_widget = !self.claim_oem_widget;
+                            if self.claim_oem_widget {
+                                self.install_widget = true;
+                            }
                             Action::None
                         }
                         OptionRow::Autostart => {

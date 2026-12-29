@@ -36,6 +36,7 @@ pub enum ProgressEvent {
 #[derive(Debug, Clone)]
 pub struct InstallOptions {
     pub install_widget: bool,
+    pub claim_oem_widget: bool,
     pub start_with_windows: bool,
     pub source: Source,
 }
@@ -249,7 +250,7 @@ fn install_widget(
         "Installing Game Bar widget (administrator approval needed)…",
         0.85,
     );
-    let outcome = run_widget_install_script(&script);
+    let outcome = run_widget_install_script(&script, options.claim_oem_widget);
     let _ = std::fs::remove_dir_all(&temp);
     outcome
 }
@@ -610,7 +611,7 @@ fn set_autostart(enabled: bool, daemon_exe: &Path) -> Result<()> {
 /// Run the widget's Install.ps1 elevated and wait. UAC decline is
 /// `Skipped`, not an error: the base app is already installed.
 #[cfg(windows)]
-fn run_widget_install_script(script: &Path) -> Result<WidgetOutcome> {
+fn run_widget_install_script(script: &Path, claim_oem_widget: bool) -> Result<WidgetOutcome> {
     use windows::Win32::Foundation::{CloseHandle, ERROR_CANCELLED, GetLastError};
     use windows::Win32::System::Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject};
     use windows::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
@@ -624,8 +625,13 @@ fn run_widget_install_script(script: &Path) -> Result<WidgetOutcome> {
     let verb = wide("runas");
     let file = wide("powershell.exe");
     let params = wide(&format!(
-        "-NoProfile -ExecutionPolicy Bypass -File \"{}\" -NoElevate",
-        script.display()
+        "-NoProfile -ExecutionPolicy Bypass -File \"{}\" -NoElevate{}",
+        script.display(),
+        if claim_oem_widget {
+            " -ClaimOemWidget"
+        } else {
+            ""
+        }
     ));
 
     let mut info = SHELLEXECUTEINFOW {
@@ -667,8 +673,11 @@ fn run_widget_install_script(script: &Path) -> Result<WidgetOutcome> {
 }
 
 #[cfg(not(windows))]
-fn run_widget_install_script(script: &Path) -> Result<WidgetOutcome> {
-    crate::log!("mock widget install via {}", script.display());
+fn run_widget_install_script(script: &Path, claim_oem_widget: bool) -> Result<WidgetOutcome> {
+    crate::log!(
+        "mock widget install via {} (claim_oem_widget={claim_oem_widget})",
+        script.display()
+    );
     std::thread::sleep(Duration::from_millis(400));
     Ok(WidgetOutcome::Installed)
 }
