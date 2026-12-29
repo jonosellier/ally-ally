@@ -6,32 +6,32 @@
     xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
     xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
     mc:Ignorable="d"
-    Background="{ThemeResource ApplicationPageBackgroundThemeBrush}">
+    Background="{StaticResource GameBarPanelBrush}">
 
     <ScrollViewer VerticalScrollBarVisibility="Auto"
                   HorizontalScrollBarVisibility="Disabled">
         <StackPanel Padding="16,12,16,16">
 
             <!-- Header -->
-            <TextBlock Text="ally-ally" FontSize="22" FontWeight="SemiBold" />
+            <TextBlock Text="ally-ally" FontSize="20" FontWeight="SemiBold" Foreground="{StaticResource GameBarTextBrush}" />
             <TextBlock x:Name="HeaderDetailText"
                        Text="ROG Ally"
-                       FontSize="13" Opacity="0.75" Margin="0,2,0,0" />
+                       FontSize="13" Foreground="{StaticResource GameBarTextSecondaryBrush}" Margin="0,2,0,0" />
 
             <!-- Daemon-down banner -->
             <StackPanel x:Name="DaemonDownPanel" Visibility="Collapsed" Margin="0,14,0,0">
                 <TextBlock Text="Daemon not running — start ally-ally"
                            FontSize="15" FontWeight="SemiBold" TextWrapping="Wrap" />
                 <TextBlock Text="Quick settings talk to the ally-ally background daemon. Launch ally-ally (or enable its autostart), then retry."
-                           FontSize="13" Opacity="0.75" TextWrapping="Wrap" Margin="0,4,0,0" />
-                <Button x:Name="RetryButton" Content="Retry"
+                           FontSize="13" Foreground="{StaticResource GameBarTextSecondaryBrush}" TextWrapping="Wrap" Margin="0,4,0,0" />
+                <Button x:Name="RetryButton" Content="Retry" Style="{StaticResource GameBarButtonStyle}"
                         Margin="0,10,0,0" HorizontalAlignment="Stretch"
                         Click="RetryButton_Click" />
             </StackPanel>
 
             <StackPanel x:Name="ControlsPanel">
                 <!-- Performance mode -->
-                <TextBlock Text="PERFORMANCE MODE" Style="{StaticResource SectionLabelStyle}" />
+                <TextBlock Text="Performance mode" Style="{StaticResource SectionLabelStyle}" />
                 <Grid>
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="*" />
@@ -55,7 +55,7 @@
                         <ColumnDefinition Width="*" />
                         <ColumnDefinition Width="Auto" />
                     </Grid.ColumnDefinitions>
-                    <TextBlock Text="TDP (SPL)" FontSize="13" FontWeight="SemiBold" Opacity="0.75"
+                    <TextBlock Text="TDP (SPL)" FontSize="13" FontWeight="SemiBold" Foreground="{StaticResource GameBarTextSecondaryBrush}"
                                VerticalAlignment="Center" />
                     <TextBlock x:Name="TdpValueText" Grid.Column="1" Text="— W"
                                FontSize="15" FontWeight="SemiBold" />
@@ -66,10 +66,10 @@
                         ValueChanged="TdpSlider_ValueChanged" />
                 <TextBlock x:Name="CustomLimitsText"
                            Text="Custom power limits active"
-                           FontSize="12" Opacity="0.75" Visibility="Collapsed" />
+                           FontSize="12" Foreground="{StaticResource GameBarTextSecondaryBrush}" Visibility="Collapsed" />
 
                 <!-- Refresh rate -->
-                <TextBlock Text="REFRESH RATE" Style="{StaticResource SectionLabelStyle}" />
+                <TextBlock Text="Refresh rate" Style="{StaticResource SectionLabelStyle}" />
                 <Grid>
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="*" />
@@ -84,7 +84,7 @@
                 </Grid>
 
                 <!-- Controller mode -->
-                <TextBlock Text="CONTROLLER MODE" Style="{StaticResource SectionLabelStyle}" />
+                <TextBlock Text="Controller mode" Style="{StaticResource SectionLabelStyle}" />
                 <Grid>
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="*" />
@@ -103,7 +103,7 @@
                 </Grid>
 
                 <!-- Battery limit -->
-                <TextBlock Text="BATTERY CHARGE LIMIT" Style="{StaticResource SectionLabelStyle}" />
+                <TextBlock Text="Battery charge limit" Style="{StaticResource SectionLabelStyle}" />
                 <Grid>
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="*" />
@@ -117,13 +117,13 @@
                                  Checked="BatteryLimit_Checked" />
                 </Grid>
 
-                <Button x:Name="OpenAppButton" Content="Open ally-ally"
+                <Button x:Name="OpenAppButton" Content="Open ally-ally" Style="{StaticResource GameBarButtonStyle}"
                         Margin="0,18,0,0" HorizontalAlignment="Stretch"
                         Click="OpenAppButton_Click" />
             </StackPanel>
 
             <TextBlock x:Name="StatusText" Text=""
-                       FontSize="12" Opacity="0.75" TextWrapping="Wrap"
+                       FontSize="12" Foreground="{StaticResource GameBarTextSecondaryBrush}" TextWrapping="Wrap"
                        Margin="0,12,0,0" />
         </StackPanel>
     </ScrollViewer>
