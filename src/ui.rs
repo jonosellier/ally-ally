@@ -51,6 +51,7 @@ struct Palette {
     accent: Hsla,
     accent_soft: Hsla,
     panel: Hsla,
+    dialog: Hsla,
     good: Hsla,
     warn: Hsla,
     bad: Hsla,
@@ -73,6 +74,13 @@ impl Palette {
             accent: color(keys::ACCENT_FILL_COLOR_DEFAULT_BRUSH),
             accent_soft: color(keys::SUBTLE_FILL_COLOR_SECONDARY),
             panel: color(keys::LAYER_FILL_COLOR_DEFAULT),
+            // Layer fill is translucent (meant over Mica); dialogs/popups
+            // need the opaque solid base or content shows through.
+            dialog: {
+                let mut c = color(keys::SOLID_BACKGROUND_FILL_COLOR_BASE);
+                c.a = 1.0;
+                c
+            },
             good: color(keys::SYSTEM_FILL_COLOR_SUCCESS),
             warn: color(keys::SYSTEM_FILL_COLOR_CAUTION),
             bad: color(keys::SYSTEM_FILL_COLOR_CRITICAL),
@@ -3011,7 +3019,7 @@ impl AllyApp {
                         .rounded_2xl()
                         .border_1()
                         .border_color(palette.border)
-                        .bg(palette.panel)
+                        .bg(palette.dialog)
                         .shadow_xl()
                         .occlude()
                         .child(
@@ -3084,7 +3092,7 @@ impl AllyApp {
                         .rounded_xl()
                         .border_1()
                         .border_color(palette.border)
-                        .bg(palette.card_selected)
+                        .bg(palette.dialog)
                         .shadow_xl()
                         .child(message.clone()),
                 )
