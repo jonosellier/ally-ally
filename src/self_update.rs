@@ -28,7 +28,34 @@ pub fn is_newer(candidate: &str, current: &str) -> bool {
     }
 }
 
-/// Latest release version (without the v prefix), if newer than ours.
+/// Assets a complete release must carry. SHA256SUMS.txt is the manifest:
+/// a release whose sums file is missing (CI still running / failed) or
+/// lacks any of these is not announced as an update, so users are never
+/// offered a version they cannot actually install.
+pub const EXPECTED_ASSETS: [&str; 3] = [
+    "ally-ally-win-x64.zip",
+    "ally-ally-gamebar-widget.zip",
+    "ally-ally-installer.exe",
+];
+
+/// True when every expected asset has a well-formed SHA-256 entry.
+pub fn sums_complete(sums: &str) -> bool {
+    EXPECTED_ASSETS.iter().all(|asset| {
+        sums.lines().any(|line| {
+            let mut parts = line.split_whitespace();
+            matches!(
+                (parts.next(), parts.next()),
+                (Some(hash), Some(name))
+                    if name == *asset
+                        && hash.len() == 64
+                        && hash.chars().all(|c| c.is_ascii_hexdigit())
+            )
+        })
+    })
+}
+
+/// Latest release version (without the v prefix), if newer than ours
+/// AND complete (see EXPECTED_ASSETS).
 pub fn check_latest() -> Result<Option<String>> {
     let response: serde_json::Value = ureq::get(LATEST_API)
         .set("User-Agent", "ally-ally")
@@ -40,7 +67,24 @@ pub fn check_latest() -> Result<Option<String>> {
         .as_str()
         .context("release has no tag_name")?;
     let version = tag.trim_start_matches('v').to_string();
-    Ok(is_newer(&version, CURRENT_VERSION).then_some(version))
+    if !is_newer(&version, CURRENT_VERSION) {
+        return Ok(None);
+    }
+    // Only announce the update once the release is complete: CI uploads
+    // SHA256SUMS.txt last-ish, and a failed build leaves an asset-less
+    // release that must not be offered.
+    let sums_url = format!("{DOWNLOAD_BASE}/v{version}/SHA256SUMS.txt");
+    match download(&sums_url) {
+        Ok(bytes) if sums_complete(&String::from_utf8_lossy(&bytes)) => Ok(Some(version)),
+        Ok(_) => {
+            crate::log!("self-update: v{version} exists but SHA256SUMS.txt is incomplete; not announcing");
+            Ok(None)
+        }
+        Err(e) => {
+            crate::log!("self-update: v{version} exists but SHA256SUMS.txt unavailable ({e:#}); not announcing");
+            Ok(None)
+        }
+    }
 }
 
 fn download(url: &str) -> Result<Vec<u8>> {
@@ -96,6 +140,20 @@ pub fn download_and_launch_installer(version: &str) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sums_manifest_completeness() {
+        let h = "a".repeat(64);
+        let full = format!(
+            "{h}  ally-ally-win-x64.zip\n{h}  ally-ally-gamebar-widget.zip\n{h}  ally-ally-installer.exe\n"
+        );
+        assert!(sums_complete(&full));
+        // Asset-less / partial releases (CI failed or still running).
+        assert!(!sums_complete(""));
+        assert!(!sums_complete(&format!("{h}  ally-ally-win-x64.zip\n")));
+        // Malformed hash does not count.
+        assert!(!sums_complete(&full.replace(&h, "xyz")));
+    }
 
     #[test]
     fn version_compare() {

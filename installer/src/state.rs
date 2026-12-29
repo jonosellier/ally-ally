@@ -289,6 +289,10 @@ mod tests {
         s.handle_nav(NavButton::Confirm); // toggle widget off
         assert!(!s.install_widget);
         s.handle_nav(NavButton::Down);
+        s.handle_nav(NavButton::Confirm); // claim OEM widget on (forces widget on)
+        assert!(s.claim_oem_widget);
+        assert!(s.install_widget);
+        s.handle_nav(NavButton::Down);
         s.handle_nav(NavButton::Confirm); // autostart on
         assert!(s.start_with_windows);
         s.handle_nav(NavButton::Down);
@@ -314,7 +318,7 @@ mod tests {
     fn failed_retry_and_back() {
         let mut s = InstallerState::default();
         s.handle_nav(NavButton::Confirm);
-        s.option_focus = 2;
+        s.option_focus = 3; // Install row
         s.handle_nav(NavButton::Confirm);
         s.install_failed("network down".into());
         assert_eq!(s.page, Page::Failed);
