@@ -26,7 +26,7 @@ use std::path::PathBuf;
 
 /// Pinned release this installer installs. Bump with each release and
 /// rebuild the installer; never silently install "latest".
-pub const VERSION: &str = "0.0.9";
+pub const VERSION: &str = "0.0.10";
 
 pub const APP_ZIP: &str = "ally-ally-win-x64.zip";
 pub const WIDGET_ZIP: &str = "ally-ally-gamebar-widget.zip";
@@ -256,9 +256,7 @@ cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc  ./SHA256SUMS.t
     fn base_url_pins_version() {
         assert_eq!(
             default_base_url(),
-            format!(
-                "https://github.com/jonosellier/ally-ally/releases/download/v{VERSION}"
-            )
+            format!("https://github.com/jonosellier/ally-ally/releases/download/v{VERSION}")
         );
         let source = Source::from_env_and_args(Some(PathBuf::from("/tmp/x")));
         assert!(matches!(source, Source::OfflineDir(_)));
