@@ -11,7 +11,7 @@
   <Identity
     Name="AllyAlly.GameBarWidget"
     Publisher="CN=ally-ally"
-    Version="0.0.11.0" />
+    Version="0.0.12.0" />
 
   <mp:PhoneIdentity PhoneProductId="9e633bb8-9603-4442-a3f1-289fa49fc3f3" PhonePublisherId="00000000-0000-0000-0000-000000000000" />
 
