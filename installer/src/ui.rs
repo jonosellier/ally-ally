@@ -1,31 +1,102 @@
-//! Fullscreen, controller-first installer UI. Same visual language and
-//! navigation feel as the main app: dark panel, ROG-red accent, D-pad to
-//! move, A to select/toggle, B to go back, LB/RB to scroll the
-//! disclaimer. Keyboard (arrows/Enter/Esc) and mouse work too.
+//! Fullscreen, controller-first installer UI, built on gpui-winui (WinUI 3
+//! controls, Mica backdrop, system theme/accent) like the main app.
+//! D-pad to move, A to select/toggle, B to go back, LB/RB to scroll the
+//! disclaimer. Every page has a bottom button bar with A/B controller
+//! glyphs; the buttons are mouse-clickable and drive the same
+//! `state.handle_nav` transitions as the controller. Keyboard
+//! (arrows/Enter/Esc) works too.
 
 use crate::input::{NavButton, NavEvent};
 use crate::install::{self, InstallOptions, ProgressEvent};
 use crate::release::{self, Source};
 use crate::state::{Action, InstallerState, OptionRow, Page};
 use gpui::{
-    Bounds, Context, FocusHandle, FontWeight, KeyDownEvent, QuitMode, Render, ScrollHandle, Task,
-    Window, WindowBounds, WindowOptions, div, point, prelude::*, px, rgb, size,
+    Bounds, Context, FocusHandle, FontWeight, Hsla, KeyDownEvent, QuitMode, Render, ScrollHandle,
+    Task, Window, WindowBounds, WindowOptions, div, point, prelude::*, px, size,
+};
+use gpui_winui::theme::keys;
+use gpui_winui::{
+    Button, CheckBox, InfoBar, InfoBarSeverity, ProgressBar, SystemBackdrop, WinUiRoot,
 };
 use std::path::PathBuf;
 
-// Theme — identical values to src/ui.rs in the main app.
-const BG: u32 = 0x0B0E14;
-const PANEL: u32 = 0x121722;
-const CARD: u32 = 0x171D2B;
-const CARD_SELECTED: u32 = 0x232D45;
-const BORDER: u32 = 0x2A3348;
-const TEXT: u32 = 0xE8ECF4;
-const MUTED: u32 = 0x93A0B8;
-const FAINT: u32 = 0x5E6B84;
-const ACCENT: u32 = 0xE6002E; // ROG red
-const GOOD: u32 = 0x3FB96B;
-const WARN: u32 = 0xE0A83C;
-const BAD: u32 = 0xE5484D;
+/// Colours for the custom divs that remain (cards, steps, header),
+/// resolved each frame from the active WinUI theme.
+#[derive(Clone, Copy)]
+struct Palette {
+    text: Hsla,
+    muted: Hsla,
+    faint: Hsla,
+    card: Hsla,
+    card_selected: Hsla,
+    border: Hsla,
+    accent: Hsla,
+    panel: Hsla,
+    good: Hsla,
+}
+
+impl Palette {
+    fn resolve(cx: &gpui::App) -> Palette {
+        let theme = gpui_winui::active_theme(cx);
+        let color = |key| gpui_winui::paint::hsla(theme.color(key));
+        Palette {
+            text: color(keys::TEXT_FILL_COLOR_PRIMARY),
+            muted: color(keys::TEXT_FILL_COLOR_SECONDARY),
+            faint: color(keys::TEXT_FILL_COLOR_TERTIARY),
+            card: color(keys::CARD_BACKGROUND_FILL_COLOR_DEFAULT),
+            card_selected: color(keys::SUBTLE_FILL_COLOR_SECONDARY),
+            border: color(keys::CARD_STROKE_COLOR_DEFAULT),
+            accent: color(keys::ACCENT_FILL_COLOR_DEFAULT_BRUSH),
+            panel: color(keys::LAYER_FILL_COLOR_DEFAULT),
+            good: color(keys::SYSTEM_FILL_COLOR_SUCCESS),
+        }
+    }
+}
+
+/// A/B button glyphs for the bottom button bar (assets/buttons; Zacksly
+/// CC BY 3.0 — see assets/buttons/ATTRIBUTION.md). ABXY are colored and
+/// used as-is, no tinting.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Glyph {
+    A,
+    B,
+}
+
+impl Glyph {
+    fn image(self) -> std::sync::Arc<gpui::RenderImage> {
+        static CACHE: std::sync::OnceLock<
+            std::sync::Mutex<std::collections::HashMap<Glyph, std::sync::Arc<gpui::RenderImage>>>,
+        > = std::sync::OnceLock::new();
+        let cache = CACHE.get_or_init(Default::default);
+        if let Some(img) = cache.lock().unwrap().get(&self) {
+            return img.clone();
+        }
+        let bytes: &[u8] = match self {
+            Glyph::A => include_bytes!("../../assets/buttons/a.png"),
+            Glyph::B => include_bytes!("../../assets/buttons/b.png"),
+        };
+        let decoded = image::load_from_memory(bytes)
+            .expect("embedded glyph PNG decodes")
+            .to_rgba8();
+        let (w, h) = decoded.dimensions();
+        let mut bgra = image::RgbaImage::new(w, h);
+        for (dst, src) in bgra.pixels_mut().zip(decoded.pixels()) {
+            let [r, g, b, a] = src.0;
+            // RenderImage wants BGRA.
+            *dst = image::Rgba([b, g, r, a]);
+        }
+        let img = std::sync::Arc::new(gpui::RenderImage::new(vec![image::Frame::new(bgra)]));
+        cache.lock().unwrap().insert(self, img.clone());
+        img
+    }
+
+    fn element(self, size: f32) -> gpui::AnyElement {
+        gpui::img(self.image())
+            .size(px(size))
+            .flex_shrink_0()
+            .into_any_element()
+    }
+}
 
 /// Responsive scale, same formula as the main app: full size at
 /// >=1600x900 logical, ~0.8 at 1280x720 (150% scaling on the Ally).
@@ -231,7 +302,13 @@ impl InstallerApp {
 
     // -- rendering ---------------------------------------------------------
 
-    fn header(&self, layout: Layout, title: &str, subtitle: String) -> gpui::AnyElement {
+    fn header(
+        &self,
+        layout: Layout,
+        palette: Palette,
+        title: &str,
+        subtitle: String,
+    ) -> gpui::AnyElement {
         div()
             .flex_shrink_0()
             .flex()
@@ -248,7 +325,7 @@ impl InstallerApp {
                             .w(px(5.))
                             .h(layout.s(40.))
                             .rounded_full()
-                            .bg(rgb(ACCENT)),
+                            .bg(palette.accent),
                     )
                     .child(
                         div()
@@ -264,23 +341,93 @@ impl InstallerApp {
                     .min_w(px(0.))
                     .whitespace_normal()
                     .text_size(layout.s(17.))
-                    .text_color(rgb(MUTED))
+                    .text_color(palette.muted)
                     .child(subtitle),
             )
             .into_any_element()
     }
 
-    fn footer(&self, layout: Layout, hints: &str) -> gpui::AnyElement {
-        div()
+    /// Bottom button bar present on every page: WinUI Buttons with A/B
+    /// controller glyphs, so mouse and controller users get the same
+    /// actions. Clicks drive `handle_nav(Confirm/Back)` — the exact
+    /// transitions the controller buttons take — except on Options, where
+    /// the primary button is Install: clicking it focuses the Install row
+    /// first (controller A still toggles the focused row, as before).
+    /// `primary`/`secondary` are (label, focus Install row first).
+    fn button_bar(
+        &self,
+        layout: Layout,
+        palette: Palette,
+        hint: Option<&str>,
+        primary: Option<(&str, bool)>,
+        secondary: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let glyph_size = layout.s(24.).as_f32();
+        let button_content = |glyph: Glyph, label: &str| {
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(layout.s(10.))
+                .child(glyph.element(glyph_size))
+                .child(label.to_string())
+                .into_any_element()
+        };
+        let mut bar = div()
             .flex_shrink_0()
             .pt(layout.s(18.))
-            .text_size(layout.s(15.))
-            .text_color(rgb(FAINT))
-            .child(hints.to_string())
-            .into_any_element()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(layout.s(12.));
+        if let Some(hint) = hint {
+            bar = bar.child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .whitespace_normal()
+                    .text_size(layout.s(15.))
+                    .text_color(palette.faint)
+                    .child(hint.to_string()),
+            );
+        } else {
+            bar = bar.child(div().flex_1().min_w(px(0.)));
+        }
+        if let Some(label) = secondary {
+            let entity = cx.entity();
+            bar = bar.child(
+                Button::new("bar-back")
+                    .content(button_content(Glyph::B, label))
+                    .on_click(move |_event, window, app| {
+                        let _ = entity.update(app, |this, cx| {
+                            this.handle_nav(NavButton::Back, window, cx);
+                            cx.notify();
+                        });
+                    }),
+            );
+        }
+        if let Some((label, focus_install)) = primary {
+            let entity = cx.entity();
+            bar = bar.child(
+                Button::new("bar-confirm")
+                    .accent()
+                    .content(button_content(Glyph::A, label))
+                    .on_click(move |_event, window, app| {
+                        let _ = entity.update(app, |this, cx| {
+                            if focus_install {
+                                this.state.option_focus = OptionRow::Install as usize;
+                            }
+                            this.handle_nav(NavButton::Confirm, window, cx);
+                            cx.notify();
+                        });
+                    }),
+            );
+        }
+        bar.into_any_element()
     }
 
-    fn card(&self, layout: Layout) -> gpui::Div {
+    fn card(&self, layout: Layout, palette: Palette) -> gpui::Div {
         div()
             .flex_1()
             .min_h(px(0.))
@@ -288,13 +435,18 @@ impl InstallerApp {
             .p(layout.s(24.))
             .rounded_2xl()
             .border_1()
-            .border_color(rgb(BORDER))
-            .bg(rgb(PANEL))
+            .border_color(palette.border)
+            .bg(palette.panel)
             .flex()
             .flex_col()
     }
 
-    fn render_disclaimer(&self, layout: Layout) -> gpui::AnyElement {
+    fn render_disclaimer(
+        &self,
+        layout: Layout,
+        palette: Palette,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
         let paragraphs: Vec<_> = DISCLAIMER
             .iter()
             .map(|text| {
@@ -303,7 +455,7 @@ impl InstallerApp {
                     .min_w(px(0.))
                     .whitespace_normal()
                     .text_size(layout.s(17.))
-                    .text_color(rgb(TEXT))
+                    .text_color(palette.text)
                     .child(text.to_string())
                     .into_any_element()
             })
@@ -315,6 +467,7 @@ impl InstallerApp {
             .min_h(px(0.))
             .child(self.header(
                 layout,
+                palette,
                 "Install ally-ally",
                 format!(
                     "Version {} · a controller-first control app for ROG Ally / Ally X. \
@@ -323,7 +476,7 @@ impl InstallerApp {
                 ),
             ))
             .child(
-                self.card(layout).child(
+                self.card(layout, palette).child(
                     div()
                         .id("disclaimer")
                         .flex_1()
@@ -336,9 +489,13 @@ impl InstallerApp {
                         .children(paragraphs),
                 ),
             )
-            .child(self.footer(
+            .child(self.button_bar(
                 layout,
-                "↑ ↓ / LB RB scroll · A accept and continue · B exit",
+                palette,
+                Some("↑ ↓ / LB RB scroll"),
+                Some(("Accept and continue", false)),
+                Some("Exit"),
+                cx,
             ))
             .into_any_element()
     }
@@ -346,6 +503,7 @@ impl InstallerApp {
     fn option_row(
         &self,
         layout: Layout,
+        palette: Palette,
         row: OptionRow,
         label: &str,
         hint: &str,
@@ -353,26 +511,21 @@ impl InstallerApp {
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let focused = self.state.focused_option() == row;
-        let checkbox = match checked {
-            Some(true) => div()
-                .flex_shrink_0()
-                .size(layout.s(30.))
-                .rounded_md()
-                .bg(rgb(ACCENT))
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(layout.s(18.))
-                .font_weight(FontWeight::BOLD)
-                .child("✓"),
-            Some(false) => div()
-                .flex_shrink_0()
-                .size(layout.s(30.))
-                .rounded_md()
-                .border_2()
-                .border_color(rgb(BORDER))
-                .bg(rgb(CARD)),
-            None => div().flex_shrink_0().size(layout.s(30.)),
+        let checkbox: gpui::AnyElement = match checked {
+            Some(is_checked) => {
+                let entity = cx.entity();
+                CheckBox::new(gpui::ElementId::named_usize("option-check", row as usize))
+                    .checked(is_checked)
+                    .on_change(move |_state, window, app| {
+                        let _ = entity.update(app, |this, cx| {
+                            this.state.option_focus = row as usize;
+                            this.handle_nav(NavButton::Confirm, window, cx);
+                            cx.notify();
+                        });
+                    })
+                    .into_any_element()
+            }
+            None => div().flex_shrink_0().size(layout.s(30.)).into_any_element(),
         };
         div()
             .id(gpui::ElementId::named_usize("option", row as usize))
@@ -385,14 +538,18 @@ impl InstallerApp {
             .py(layout.s(18.))
             .rounded_xl()
             .border_1()
-            .border_color(if focused { rgb(ACCENT) } else { rgb(BORDER) })
-            .bg(if focused {
-                rgb(CARD_SELECTED)
+            .border_color(if focused {
+                palette.accent
             } else {
-                rgb(CARD)
+                palette.border
+            })
+            .bg(if focused {
+                palette.card_selected
+            } else {
+                palette.card
             })
             .cursor_pointer()
-            .hover(|this| this.bg(rgb(CARD_SELECTED)))
+            .hover(|this| this.bg(palette.card_selected))
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.state.option_focus = row as usize;
                 this.handle_nav(NavButton::Confirm, window, cx);
@@ -419,14 +576,19 @@ impl InstallerApp {
                             .min_w(px(0.))
                             .whitespace_normal()
                             .text_size(layout.s(15.))
-                            .text_color(rgb(MUTED))
+                            .text_color(palette.muted)
                             .child(hint.to_string()),
                     ),
             )
             .into_any_element()
     }
 
-    fn render_options(&self, layout: Layout, cx: &mut Context<Self>) -> gpui::AnyElement {
+    fn render_options(
+        &self,
+        layout: Layout,
+        palette: Palette,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
         let install_dir = release::install_dir();
         div()
             .flex()
@@ -435,6 +597,7 @@ impl InstallerApp {
             .min_h(px(0.))
             .child(self.header(
                 layout,
+                palette,
                 "Install options",
                 format!(
                     "ally-ally {} will be installed to {}. No administrator rights are \
@@ -453,6 +616,7 @@ impl InstallerApp {
                     .gap(layout.s(12.))
                     .child(self.option_row(
                         layout,
+                        palette,
                         OptionRow::Widget,
                         "Install Xbox Game Bar widget",
                         "Quick settings (TDP, refresh rate, controller mode) inside Game Bar. \
@@ -463,6 +627,7 @@ impl InstallerApp {
                     ))
                     .child(self.option_row(
                         layout,
+                        palette,
                         OptionRow::Autostart,
                         "Start ally-ally with Windows",
                         "Starts the background daemon (ally-ally-daemon.exe) at sign-in so \
@@ -473,6 +638,7 @@ impl InstallerApp {
                     ))
                     .child(self.option_row(
                         layout,
+                        palette,
                         OptionRow::Install,
                         "Install",
                         "Downloads ally-ally, verifies its checksum, and installs it.",
@@ -480,11 +646,24 @@ impl InstallerApp {
                         cx,
                     )),
             )
-            .child(self.footer(layout, "↑ ↓ move · A toggle / select · B back"))
+            .child(self.button_bar(
+                layout,
+                palette,
+                Some("↑ ↓ move · A toggle / select"),
+                Some(("Install", true)),
+                Some("Back"),
+                cx,
+            ))
             .into_any_element()
     }
 
-    fn render_progress(&self, layout: Layout, uninstall: bool) -> gpui::AnyElement {
+    fn render_progress(
+        &self,
+        layout: Layout,
+        palette: Palette,
+        uninstall: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
         let percent = (self.state.progress * 100.).round() as i32;
         let mut steps: Vec<gpui::AnyElement> = self
             .state
@@ -497,8 +676,8 @@ impl InstallerApp {
                     .flex_row()
                     .gap(layout.s(10.))
                     .text_size(layout.s(16.))
-                    .text_color(rgb(MUTED))
-                    .child(div().text_color(rgb(GOOD)).child("✓"))
+                    .text_color(palette.muted)
+                    .child(div().text_color(palette.good).child("✓"))
                     .child(div().min_w(px(0.)).whitespace_normal().child(step.clone()))
                     .into_any_element()
             })
@@ -511,7 +690,7 @@ impl InstallerApp {
                     .flex_row()
                     .gap(layout.s(10.))
                     .text_size(layout.s(16.))
-                    .child(div().text_color(rgb(ACCENT)).child("›"))
+                    .child(div().text_color(palette.accent).child("›"))
                     .child(
                         div()
                             .min_w(px(0.))
@@ -528,6 +707,7 @@ impl InstallerApp {
             .min_h(px(0.))
             .child(self.header(
                 layout,
+                palette,
                 if uninstall {
                     "Uninstalling…"
                 } else {
@@ -540,28 +720,19 @@ impl InstallerApp {
                 },
             ))
             .child(
-                self.card(layout)
+                self.card(layout, palette)
                     .child(
-                        div()
-                            .flex_shrink_0()
-                            .h(layout.s(14.))
-                            .rounded_full()
-                            .bg(rgb(CARD))
-                            .overflow_hidden()
-                            .child(
-                                div()
-                                    .h_full()
-                                    .w(gpui::relative(self.state.progress.clamp(0., 1.)))
-                                    .rounded_full()
-                                    .bg(rgb(ACCENT)),
-                            ),
+                        ProgressBar::new("install-progress")
+                            .value((self.state.progress.clamp(0., 1.) * 100.) as f64)
+                            .range(0., 100.)
+                            .indeterminate(uninstall),
                     )
                     .child(
                         div()
                             .flex_shrink_0()
                             .pt(layout.s(10.))
                             .text_size(layout.s(15.))
-                            .text_color(rgb(MUTED))
+                            .text_color(palette.muted)
                             .child(format!("{percent}%")),
                     )
                     .child(
@@ -575,11 +746,16 @@ impl InstallerApp {
                             .children(steps),
                     ),
             )
-            .child(self.footer(layout, "Please wait…"))
+            .child(self.button_bar(layout, palette, Some("Please wait…"), None, None, cx))
             .into_any_element()
     }
 
-    fn render_failed(&self, layout: Layout) -> gpui::AnyElement {
+    fn render_failed(
+        &self,
+        layout: Layout,
+        palette: Palette,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
         div()
             .flex()
             .flex_col()
@@ -588,6 +764,7 @@ impl InstallerApp {
             .child(
                 self.header(
                     layout,
+                    palette,
                     "Install failed",
                     "Nothing was left half-installed that a retry can't fix. Details are in \
                  %LOCALAPPDATA%\\ally-ally\\logs."
@@ -595,26 +772,36 @@ impl InstallerApp {
                 ),
             )
             .child(
-                self.card(layout).child(
-                    div()
-                        .min_w(px(0.))
-                        .whitespace_normal()
-                        .overflow_hidden()
-                        .text_size(layout.s(17.))
-                        .text_color(rgb(BAD))
-                        .child(
+                div().flex_1().min_h(px(0.)).mt(layout.s(24.)).child(
+                    InfoBar::new("install-failed")
+                        .severity(InfoBarSeverity::Error)
+                        .title("Install failed")
+                        .message(
                             self.state
                                 .error
                                 .clone()
                                 .unwrap_or_else(|| "Unknown error.".into()),
-                        ),
+                        )
+                        .closable(false),
                 ),
             )
-            .child(self.footer(layout, "A retry · B back to options"))
+            .child(self.button_bar(
+                layout,
+                palette,
+                None,
+                Some(("Retry", false)),
+                Some("Back"),
+                cx,
+            ))
             .into_any_element()
     }
 
-    fn render_done(&self, layout: Layout) -> gpui::AnyElement {
+    fn render_done(
+        &self,
+        layout: Layout,
+        palette: Palette,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
         let widget_note = self.state.widget_outcome.done_message();
         div()
             .flex()
@@ -623,6 +810,7 @@ impl InstallerApp {
             .min_h(px(0.))
             .child(self.header(
                 layout,
+                palette,
                 "ally-ally is installed",
                 format!(
                     "Version {} is in {}.",
@@ -631,7 +819,7 @@ impl InstallerApp {
                 ),
             ))
             .child(
-                self.card(layout)
+                self.card(layout, palette)
                     .child(
                         div()
                             .min_w(px(0.))
@@ -647,21 +835,32 @@ impl InstallerApp {
                     )
                     .when_some(widget_note, |this, note| {
                         this.child(
-                            div()
-                                .mt(layout.s(18.))
-                                .min_w(px(0.))
-                                .whitespace_normal()
-                                .text_size(layout.s(16.))
-                                .text_color(rgb(WARN))
-                                .child(note),
+                            div().mt(layout.s(18.)).child(
+                                InfoBar::new("widget-note")
+                                    .severity(InfoBarSeverity::Warning)
+                                    .message(note)
+                                    .closable(false),
+                            ),
                         )
                     }),
             )
-            .child(self.footer(layout, "A open ally-ally · B close installer"))
+            .child(self.button_bar(
+                layout,
+                palette,
+                None,
+                Some(("Open ally-ally", false)),
+                Some("Close"),
+                cx,
+            ))
             .into_any_element()
     }
 
-    fn render_uninstall_confirm(&self, layout: Layout) -> gpui::AnyElement {
+    fn render_uninstall_confirm(
+        &self,
+        layout: Layout,
+        palette: Palette,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
         div()
             .flex()
             .flex_col()
@@ -669,6 +868,7 @@ impl InstallerApp {
             .min_h(px(0.))
             .child(self.header(
                 layout,
+                palette,
                 "Uninstall ally-ally?",
                 format!(
                     "This removes the app and its background daemon from {}, its Start \
@@ -678,7 +878,7 @@ impl InstallerApp {
                 ),
             ))
             .child(
-                self.card(layout).child(
+                self.card(layout, palette).child(
                     div()
                         .min_w(px(0.))
                         .whitespace_normal()
@@ -693,11 +893,23 @@ impl InstallerApp {
                         ),
                 ),
             )
-            .child(self.footer(layout, "A uninstall · B cancel"))
+            .child(self.button_bar(
+                layout,
+                palette,
+                None,
+                Some(("Uninstall", false)),
+                Some("Cancel"),
+                cx,
+            ))
             .into_any_element()
     }
 
-    fn render_uninstall_done(&self, layout: Layout) -> gpui::AnyElement {
+    fn render_uninstall_done(
+        &self,
+        layout: Layout,
+        palette: Palette,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
         div()
             .flex()
             .flex_col()
@@ -706,6 +918,7 @@ impl InstallerApp {
             .child(
                 self.header(
                     layout,
+                    palette,
                     "ally-ally uninstalled",
                     "The app, its background daemon, shortcut, startup entry, and Game Bar \
                  widget package are removed."
@@ -713,7 +926,7 @@ impl InstallerApp {
                 ),
             )
             .child(
-                self.card(layout).child(
+                self.card(layout, palette).child(
                     div()
                         .min_w(px(0.))
                         .whitespace_normal()
@@ -725,7 +938,7 @@ impl InstallerApp {
                         ),
                 ),
             )
-            .child(self.footer(layout, "A / B close"))
+            .child(self.button_bar(layout, palette, None, Some(("Close", false)), None, cx))
             .into_any_element()
     }
 }
@@ -733,15 +946,16 @@ impl InstallerApp {
 impl Render for InstallerApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let layout = Layout::from_window(window);
+        let palette = Palette::resolve(cx);
         let page = match self.state.page {
-            Page::Disclaimer => self.render_disclaimer(layout),
-            Page::Options => self.render_options(layout, cx),
-            Page::Progress => self.render_progress(layout, false),
-            Page::Failed => self.render_failed(layout),
-            Page::Done => self.render_done(layout),
-            Page::UninstallConfirm => self.render_uninstall_confirm(layout),
-            Page::UninstallProgress => self.render_progress(layout, true),
-            Page::UninstallDone => self.render_uninstall_done(layout),
+            Page::Disclaimer => self.render_disclaimer(layout, palette, cx),
+            Page::Options => self.render_options(layout, palette, cx),
+            Page::Progress => self.render_progress(layout, palette, false, cx),
+            Page::Failed => self.render_failed(layout, palette, cx),
+            Page::Done => self.render_done(layout, palette, cx),
+            Page::UninstallConfirm => self.render_uninstall_confirm(layout, palette, cx),
+            Page::UninstallProgress => self.render_progress(layout, palette, true, cx),
+            Page::UninstallDone => self.render_uninstall_done(layout, palette, cx),
         };
         div()
             .size_full()
@@ -749,8 +963,9 @@ impl Render for InstallerApp {
             .flex()
             .flex_row()
             .justify_center()
-            .bg(rgb(BG))
-            .text_color(rgb(TEXT))
+            // No background: the WinUiRoot Mica backdrop shows through.
+            .text_color(palette.text)
+            .font_family("Segoe UI Variable Text")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 this.handle_key(event, window, cx);
@@ -773,12 +988,13 @@ pub fn run(uninstall: bool, offline_dir: Option<PathBuf>) {
     crate::input::spawn_poller(nav_tx);
 
     gpui_platform::application().run(move |cx| {
+        gpui_winui::init(cx);
         cx.set_quit_mode(QuitMode::Explicit);
         let bounds = cx
             .primary_display()
             .map(|display| display.bounds())
             .unwrap_or_else(|| Bounds::centered(None, size(px(1920.), px(1080.)), cx));
-        cx.open_window(
+        WinUiRoot::open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Fullscreen(bounds)),
                 titlebar: None,
@@ -786,6 +1002,8 @@ pub fn run(uninstall: bool, offline_dir: Option<PathBuf>) {
                 show: true,
                 ..Default::default()
             },
+            SystemBackdrop::Mica,
+            cx,
             move |window, cx| {
                 cx.new(|cx| InstallerApp::new(uninstall, offline_dir, nav_rx, window, cx))
             },
