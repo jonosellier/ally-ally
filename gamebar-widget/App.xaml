@@ -11,34 +11,34 @@
              Widget UI state guidance, accent for selection. -->
         <AcrylicBrush x:Key="GameBarPanelBrush"
                       BackgroundSource="Backdrop"
-                      TintColor="#202020" TintOpacity="0.85"
-                      FallbackColor="#202020" />
-        <SolidColorBrush x:Key="GameBarButtonBrush" Color="#3A3A3A" />
-        <SolidColorBrush x:Key="GameBarButtonHoverBrush" Color="#454545" />
-        <SolidColorBrush x:Key="GameBarButtonPressedBrush" Color="#333333" />
+                      TintColor="#2B2F36" TintOpacity="0.9"
+                      FallbackColor="#2B2F36" />
+        <SolidColorBrush x:Key="GameBarButtonBrush" Color="#3D434C" />
+        <SolidColorBrush x:Key="GameBarButtonHoverBrush" Color="#484F59" />
+        <SolidColorBrush x:Key="GameBarButtonPressedBrush" Color="#363C44" />
         <SolidColorBrush x:Key="GameBarStrokeBrush" Color="#33FFFFFF" />
         <SolidColorBrush x:Key="GameBarTextBrush" Color="#FFFFFF" />
         <SolidColorBrush x:Key="GameBarTextSecondaryBrush" Color="#C7C7C7" />
 
         <Style x:Key="SectionLabelStyle" TargetType="TextBlock">
-            <Setter Property="FontSize" Value="13" />
+            <Setter Property="FontSize" Value="15" />
             <Setter Property="FontWeight" Value="SemiBold" />
             <Setter Property="Foreground" Value="{StaticResource GameBarTextBrush}" />
-            <Setter Property="Margin" Value="0,16,0,8" />
+            <Setter Property="Margin" Value="0,20,0,10" />
         </Style>
 
         <!-- Segmented option as a Game Bar pill button: subtle fill at
              rest, accent fill when checked. -->
         <Style x:Key="SegmentedRadioStyle" TargetType="RadioButton">
             <Setter Property="MinWidth" Value="0" />
-            <Setter Property="MinHeight" Value="40" />
+            <Setter Property="MinHeight" Value="52" />
             <Setter Property="HorizontalAlignment" Value="Stretch" />
             <Setter Property="HorizontalContentAlignment" Value="Center" />
             <Setter Property="VerticalContentAlignment" Value="Center" />
-            <Setter Property="Padding" Value="8,6" />
-            <Setter Property="Margin" Value="2,0" />
+            <Setter Property="Padding" Value="10,10" />
+            <Setter Property="Margin" Value="3,0" />
             <Setter Property="Foreground" Value="{StaticResource GameBarTextBrush}" />
-            <Setter Property="FontSize" Value="14" />
+            <Setter Property="FontSize" Value="16" />
             <Setter Property="Template">
                 <Setter.Value>
                     <ControlTemplate TargetType="RadioButton">
@@ -82,7 +82,7 @@
                                     Background="{StaticResource GameBarButtonBrush}"
                                     BorderBrush="{StaticResource GameBarStrokeBrush}"
                                     BorderThickness="1"
-                                    CornerRadius="6"
+                                    CornerRadius="8"
                                     Padding="{TemplateBinding Padding}">
                                 <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
                                                   VerticalAlignment="{TemplateBinding VerticalContentAlignment}"
@@ -96,12 +96,12 @@
         </Style>
 
         <Style x:Key="GameBarButtonStyle" TargetType="Button">
-            <Setter Property="MinHeight" Value="40" />
+            <Setter Property="MinHeight" Value="56" />
             <Setter Property="HorizontalAlignment" Value="Stretch" />
             <Setter Property="HorizontalContentAlignment" Value="Center" />
-            <Setter Property="Padding" Value="12,8" />
+            <Setter Property="Padding" Value="16,12" />
             <Setter Property="Foreground" Value="{StaticResource GameBarTextBrush}" />
-            <Setter Property="FontSize" Value="14" />
+            <Setter Property="FontSize" Value="17" />
             <Setter Property="Template">
                 <Setter.Value>
                     <ControlTemplate TargetType="Button">
@@ -134,7 +134,7 @@
                                     Background="{StaticResource GameBarButtonBrush}"
                                     BorderBrush="{StaticResource GameBarStrokeBrush}"
                                     BorderThickness="1"
-                                    CornerRadius="6"
+                                    CornerRadius="8"
                                     Padding="{TemplateBinding Padding}">
                                 <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
                                                   VerticalAlignment="{TemplateBinding VerticalContentAlignment}"

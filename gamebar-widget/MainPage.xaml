@@ -10,13 +10,13 @@
 
     <ScrollViewer VerticalScrollBarVisibility="Auto"
                   HorizontalScrollBarVisibility="Disabled">
-        <StackPanel Padding="16,12,16,16">
+        <StackPanel Padding="20,16,20,20">
 
             <!-- Header -->
-            <TextBlock Text="ally-ally" FontSize="20" FontWeight="SemiBold" Foreground="{StaticResource GameBarTextBrush}" />
+            <TextBlock Text="ally-ally" FontSize="22" FontWeight="SemiBold" Foreground="{StaticResource GameBarTextBrush}" />
             <TextBlock x:Name="HeaderDetailText"
                        Text="ROG Ally"
-                       FontSize="13" Foreground="{StaticResource GameBarTextSecondaryBrush}" Margin="0,2,0,0" />
+                       FontSize="15" Foreground="{StaticResource GameBarTextSecondaryBrush}" Margin="0,3,0,0" />
 
             <!-- Daemon-down banner -->
             <StackPanel x:Name="DaemonDownPanel" Visibility="Collapsed" Margin="0,14,0,0">
@@ -50,15 +50,15 @@
                 </Grid>
 
                 <!-- TDP -->
-                <Grid Margin="0,14,0,0">
+                <Grid Margin="0,20,0,0">
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="*" />
                         <ColumnDefinition Width="Auto" />
                     </Grid.ColumnDefinitions>
-                    <TextBlock Text="TDP (SPL)" FontSize="13" FontWeight="SemiBold" Foreground="{StaticResource GameBarTextSecondaryBrush}"
+                    <TextBlock Text="TDP (SPL)" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource GameBarTextSecondaryBrush}"
                                VerticalAlignment="Center" />
                     <TextBlock x:Name="TdpValueText" Grid.Column="1" Text="— W"
-                               FontSize="15" FontWeight="SemiBold" />
+                               FontSize="17" FontWeight="SemiBold" />
                 </Grid>
                 <Slider x:Name="TdpSlider"
                         Minimum="5" Maximum="30" StepFrequency="1" TickFrequency="5"
